@@ -1,0 +1,1 @@
+Modern on-device text-to-speech models turn plain prose into natural speech in real time without relying on cloud round trips. By streaming audio frames as they are generated, local tools and agents can speak clearly and responsively on ordinary hardware.

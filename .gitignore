@@ -1,0 +1,9 @@
+/target/
+*.wav
+.env
+inputs/2026-11-13_cubot-p50-wifi-p2p-5ghz-vs-ap0-analysis.md
+weights/*.gguf
+weights/*.safetensors
+weights/*.model
+weights/*.json
+weights/moonshine-streaming-tiny/

@@ -1,0 +1,40 @@
+[package]
+name = "phonon-tts"
+version = "0.1.0"
+edition = "2024"
+authors = ["kelexine <https://github.com/kelexine>"]
+description = "Local streaming Phonon TTS + Moonshine STT engine, live audio pipe, OpenAI/WebSocket server, and voice-chat loop"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = ["playback", "server", "stt", "voice-chat"]
+playback = ["dep:cpal"]
+server = ["dep:axum", "dep:tokio", "dep:futures-util"]
+stt = ["dep:xn", "dep:tokenizers"]
+voice-chat = ["stt", "playback", "dep:reqwest", "dep:tokio", "dep:futures-util"]
+hub = ["ptts/hub"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ptts = { version = "0.9.0", features = ["hf"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Optional live audio I/O (playback + mic capture)
+cpal = { version = "0.15", optional = true }
+
+# Optional pure-Rust Moonshine Streaming STT runtime
+tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-regex"], optional = true }
+xn = { version = "0.2.16", optional = true }
+
+# Optional OpenAI + WebSocket server
+axum = { version = "0.8", features = ["ws", "multipart"], optional = true }
+futures-util = { version = "0.3", optional = true }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"], optional = true }
+
+# Optional LLM HTTP client for full-duplex voice-chat
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"], optional = true }
