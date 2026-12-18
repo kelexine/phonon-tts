@@ -85,6 +85,25 @@ pub fn resolve_voice_name(input: &str) -> String {
     trimmed.to_string()
 }
 
+/// Return a comma-separated list of all built-in friendly voice names.
+#[must_use]
+pub fn builtin_voice_names() -> String {
+    BUILTIN_VOICES
+        .iter()
+        .map(|&(name, _, _)| name)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Check whether `input` matches a built-in voice name or checkpoint ID.
+#[must_use]
+pub fn is_builtin_voice(input: &str) -> bool {
+    let trimmed = input.trim();
+    BUILTIN_VOICES
+        .iter()
+        .any(|&(name, id, _)| name.eq_ignore_ascii_case(trimmed) || id == trimmed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

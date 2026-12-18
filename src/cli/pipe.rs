@@ -7,7 +7,7 @@ use std::io::{self, BufRead};
 use anyhow::{Context, Result};
 use clap::Args;
 use phonon_tts::config::{EngineConfig, resolve_voice_name};
-use phonon_tts::engine::{SynthesisRequest, TextChunker, TtsEngine};
+use phonon_tts::engine::{SynthesisRequest, TextChunker, TtsEngine, has_speakable_content};
 
 /// Arguments for `phonon-tts pipe`.
 #[derive(Debug, Args)]
@@ -77,6 +77,9 @@ fn speak_phrase(
     phrase: &str,
     voice: Option<&str>,
 ) -> Result<()> {
+    if !has_speakable_content(phrase) {
+        return Ok(());
+    }
     let mut req = SynthesisRequest::new(phrase);
     if let Some(v) = voice {
         req = req.with_voice(v);

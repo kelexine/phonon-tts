@@ -7,7 +7,9 @@ use std::sync::Arc;
 use ptts::checkpoint::{Checkpoint, ResolveOptions};
 use ptts::synth::{SpeechOptions, SpeechStream, Synth};
 
-use crate::config::{BUILTIN_VOICES, EngineConfig, resolve_voice_name};
+use crate::config::{
+    BUILTIN_VOICES, EngineConfig, builtin_voice_names, is_builtin_voice, resolve_voice_name,
+};
 use crate::error::{Error, Result};
 
 /// Parameters for a single text-to-speech synthesis request.
@@ -76,6 +78,12 @@ impl TtsEngine {
 
         let mut builder = checkpoint.builder(config.lang).device(config.device);
         if let Some(voice) = &config.default_voice {
+            if !is_builtin_voice(voice) {
+                return Err(Error::InvalidArgument(format!(
+                    "unknown voice '{voice}'; available voices: {}",
+                    builtin_voice_names()
+                )));
+            }
             builder = builder.voice(resolve_voice_name(voice));
         }
 
@@ -120,10 +128,18 @@ impl TtsEngine {
 }
 
 fn validate_text(text: &str) -> Result<()> {
-    if text.trim().is_empty() {
-        return Err(Error::InvalidArgument("input text cannot be empty".into()));
+    if !has_speakable_content(text) {
+        return Err(Error::InvalidArgument(
+            "input text must contain at least one letter or digit".into(),
+        ));
     }
     Ok(())
+}
+
+/// True when `text` contains at least one alphanumeric character that TTS can normalize.
+#[must_use]
+pub fn has_speakable_content(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
 }
 
 fn register_builtin_aliases(synth: &mut Synth) {
