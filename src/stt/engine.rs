@@ -23,6 +23,15 @@ struct MoonshineInner {
     tokenizer: Tokenizer,
 }
 
+/// Maximum audio chunk length in seconds per decoder pass (well under `max_pos` 81.92s).
+const MAX_CHUNK_SECS: usize = 20;
+
+/// Half-window in seconds searched around each chunk boundary for the quietest split point.
+const SPLIT_SEARCH_HALF_SECS: usize = 2;
+
+/// Energy analysis window length in milliseconds when picking a quiet split point.
+const SPLIT_RMS_WINDOW_MS: usize = 50;
+
 /// Thread-safe handle to a loaded Moonshine Streaming ASR model.
 #[derive(Clone)]
 pub struct SttEngine {
@@ -65,11 +74,23 @@ impl SttEngine {
         self.inner.sample_rate
     }
 
-    /// Transcribe 16 kHz mono `f32` PCM samples into text.
+    /// Transcribe 16 kHz mono `f32` PCM samples into text, chunking long audio automatically.
     pub fn transcribe_pcm_16k(&self, samples: &[f32]) -> Result<String> {
         if samples.is_empty() {
             return Ok(String::new());
         }
+        let chunks = split_audio_chunks(samples, self.inner.sample_rate);
+        let mut parts = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let text = self.transcribe_chunk(chunk)?;
+            if !text.is_empty() {
+                parts.push(text);
+            }
+        }
+        Ok(parts.join(" "))
+    }
+
+    fn transcribe_chunk(&self, samples: &[f32]) -> Result<String> {
         let (features, enc_len) = self.inner.frontend.forward(samples)?;
         if enc_len == 0 {
             return Ok(String::new());
@@ -88,5 +109,84 @@ impl SttEngine {
             .decode(&token_ids, true)
             .map_err(|e| Error::Server(format!("tokenizer decode failed: {e}")))?;
         Ok(text.trim().to_string())
+    }
+}
+
+/// Split long audio into ~20s slices at the quietest 50 ms frame within `±2s` of each boundary.
+fn split_audio_chunks(samples: &[f32], sample_rate: u32) -> Vec<&[f32]> {
+    let sr = sample_rate as usize;
+    let max_chunk = sr * MAX_CHUNK_SECS;
+    if samples.len() <= max_chunk {
+        return vec![samples];
+    }
+
+    let half_search = sr * SPLIT_SEARCH_HALF_SECS;
+    let rms_win = (sr * SPLIT_RMS_WINDOW_MS / 1000).max(1);
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+
+    while start < samples.len() {
+        let remaining = samples.len() - start;
+        if remaining <= max_chunk {
+            chunks.push(&samples[start..]);
+            break;
+        }
+        let target = start + max_chunk;
+        let lo = target.saturating_sub(half_search).max(start + rms_win);
+        let hi = (target + half_search)
+            .min(samples.len())
+            .saturating_sub(rms_win);
+        let split_at = find_quietest_point(samples, lo, hi, rms_win).unwrap_or(target);
+        chunks.push(&samples[start..split_at]);
+        start = split_at;
+    }
+
+    chunks
+}
+
+fn find_quietest_point(samples: &[f32], lo: usize, hi: usize, win: usize) -> Option<usize> {
+    if lo >= hi {
+        return None;
+    }
+    let mut best_pos = lo;
+    let mut best_energy = f32::INFINITY;
+    let mut pos = lo;
+    while pos <= hi {
+        let slice = &samples[pos..pos + win];
+        let energy: f32 = slice.iter().map(|&s| s * s).sum();
+        if energy < best_energy {
+            best_energy = energy;
+            best_pos = pos + win / 2;
+        }
+        pos += win;
+    }
+    Some(best_pos)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_audio_stays_single_chunk() {
+        let pcm = vec![0.1_f32; 16_000 * 10];
+        let chunks = split_audio_chunks(&pcm, 16_000);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].len(), pcm.len());
+    }
+
+    #[test]
+    fn long_audio_splits_at_quiet_boundary() {
+        let sr = 16_000usize;
+        let mut pcm = vec![0.5_f32; sr * 45];
+        // Carve a silent valley right at 19.0s..19.2s.
+        let silent_start = sr * 19;
+        let silent_end = silent_start + sr / 5;
+        pcm[silent_start..silent_end].fill(0.0);
+
+        let chunks = split_audio_chunks(&pcm, sr as u32);
+        assert!(chunks.len() >= 2);
+        let first_len = chunks[0].len();
+        assert!(first_len >= silent_start && first_len <= silent_end);
     }
 }

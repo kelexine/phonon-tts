@@ -444,11 +444,38 @@ impl MoonshineDecoder {
                 break;
             }
             tokens.push(next_tok);
+            if let Some(trim_to) = find_repeating_ngram_trim(&tokens, 12, 3) {
+                tokens.truncate(trim_to);
+                break;
+            }
             current_tok = next_tok;
         }
 
         Ok(tokens)
     }
+}
+
+/// If the tail of `tokens` repeats the same `n`-token phrase (`1 <= n <= max_n`)
+/// at least `min_repeats` times consecutively, return the truncated length keeping one copy.
+fn find_repeating_ngram_trim(tokens: &[u32], max_n: usize, min_repeats: usize) -> Option<usize> {
+    let len = tokens.len();
+    let limit = max_n.min(len / min_repeats);
+    for n in 1..=limit {
+        let total = n * min_repeats;
+        let base = &tokens[len - n..len];
+        let mut matched = true;
+        for r in 2..=min_repeats {
+            let start = len - r * n;
+            if &tokens[start..start + n] != base {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return Some(len - total + n);
+        }
+    }
+    None
 }
 
 fn argmax_u32(logits: &[f32]) -> u32 {
@@ -478,5 +505,16 @@ mod tests {
         apply_rotary_cached(&mut vec, 1, 40, 32, &cos_sin);
         assert!(vec[32..40].iter().all(|&v| (v - 1.0).abs() < 1e-6));
         assert!((vec[0] - 1.0).abs() > 1e-3);
+    }
+
+    #[test]
+    fn repeating_ngram_guard_trims_phrase_loops() {
+        let tokens = vec![10, 20, 30, 40, 20, 30, 40, 20, 30, 40];
+        let trim_to = find_repeating_ngram_trim(&tokens, 12, 3);
+        assert_eq!(trim_to, Some(4));
+        assert_eq!(&tokens[..trim_to.unwrap()], &[10, 20, 30, 40]);
+
+        let normal = vec![10, 20, 30, 40, 20, 30];
+        assert_eq!(find_repeating_ngram_trim(&normal, 12, 3), None);
     }
 }
