@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 
-use crate::capture::decode_wav_to_mono;
+use crate::capture::decode_audio_to_mono;
 use crate::server::AppState;
 use crate::stt::SttEngine;
 
@@ -42,11 +42,17 @@ pub async fn create_transcription(
     };
 
     let mut file_bytes: Option<Vec<u8>> = None;
+    let mut file_ext: Option<String> = None;
     let mut response_format = "json".to_string();
 
     while let Ok(Some(field)) = multipart.next_field().await {
         let name = field.name().unwrap_or_default().to_string();
         if name == "file" {
+            file_ext = field
+                .file_name()
+                .and_then(|f| std::path::Path::new(f).extension())
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase);
             if let Ok(bytes) = field.bytes().await {
                 file_bytes = Some(bytes.to_vec());
             }
@@ -67,7 +73,7 @@ pub async fn create_transcription(
 
     let target_rate = stt.sample_rate();
     let result = tokio::task::spawn_blocking(move || -> crate::Result<String> {
-        let samples = decode_wav_to_mono(&bytes, target_rate)?;
+        let samples = decode_audio_to_mono(bytes, file_ext.as_deref(), target_rate)?;
         stt.transcribe_pcm_16k(&samples)
     })
     .await;

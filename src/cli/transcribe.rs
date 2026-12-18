@@ -11,7 +11,7 @@ use phonon_tts::stt::{DEFAULT_STT_WEIGHTS_DIR, SttConfig, SttEngine, SttQuantMod
 /// Arguments for `phonon-tts transcribe`.
 #[derive(Debug, Args)]
 pub struct TranscribeArgs {
-    /// Input WAV file to transcribe (omit when using `--mic`).
+    /// Input audio file to transcribe (WAV, MP3, FLAC, OGG, M4A; omit with `--mic`).
     pub file: Option<PathBuf>,
 
     /// Stream live audio from the default microphone.
@@ -42,9 +42,9 @@ pub fn run(args: &TranscribeArgs) -> Result<()> {
     let path = args
         .file
         .as_ref()
-        .context("provide a WAV file path or pass `--mic`")?;
-    let samples = phonon_tts::capture::load_wav_file(path, stt.sample_rate())
-        .with_context(|| format!("failed to read WAV {}", path.display()))?;
+        .context("provide an audio file path or pass `--mic`")?;
+    let samples = phonon_tts::capture::load_audio_file(path, stt.sample_rate())
+        .with_context(|| format!("failed to decode audio {}", path.display()))?;
     let text = stt.transcribe_pcm_16k(&samples)?;
     println!("{text}");
     Ok(())

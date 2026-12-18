@@ -10,7 +10,7 @@ license = "MIT OR Apache-2.0"
 default = ["playback", "server", "stt", "voice-chat"]
 playback = ["dep:cpal"]
 server = ["dep:axum", "dep:tokio", "dep:futures-util"]
-stt = ["dep:xn", "dep:tokenizers"]
+stt = ["dep:xn", "dep:tokenizers", "dep:symphonia"]
 voice-chat = ["stt", "playback", "dep:reqwest", "dep:tokio", "dep:futures-util"]
 hub = ["ptts/hub"]
 
@@ -28,6 +28,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 cpal = { version = "0.15", optional = true }
 
 # Optional pure-Rust Moonshine Streaming STT runtime
+symphonia = { version = "0.5.3", features = ["all"], optional = true }
 tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-regex"], optional = true }
 xn = { version = "0.2.16", optional = true }
 
