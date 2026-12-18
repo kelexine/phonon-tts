@@ -1,11 +1,12 @@
 // Author: kelexine <https://github.com/kelexine>
 // Date: 2026-12-18
-// Purpose: Moonshine Streaming autoregressive decoder with partial RoPE, KV cache, and cross-attention.
+// Purpose: Moonshine Streaming autoregressive decoder with precomputed RoPE, scratch buffers, and KV cache.
 
 use crate::error::Result;
 use crate::stt::config::{MoonshineModelConfig, SttQuantMode};
 use crate::stt::layers::{
-    LinearLayer, TensorMap, layer_norm_rows, silu_inplace, softmax_inplace, take_f32_vec,
+    LinearLayer, TensorMap, dot_f32, layer_norm_rows_into, silu_inplace, softmax_inplace,
+    take_f32_vec,
 };
 
 struct DecoderLayer {
@@ -14,7 +15,6 @@ struct DecoderLayer {
     num_heads: usize,
     head_dim: usize,
     rotary_dim: usize,
-    rope_theta: f32,
     input_ln: Vec<f32>,
     post_attn_ln: Vec<f32>,
     final_ln: Vec<f32>,
@@ -31,10 +31,48 @@ struct DecoderLayer {
 }
 
 struct LayerCache {
-    self_k: Vec<f32>, // [steps, hidden_size]
+    self_k: Vec<f32>,
     self_v: Vec<f32>,
-    cross_k: Vec<f32>, // [enc_len, hidden_size]
+    cross_k: Vec<f32>,
     cross_v: Vec<f32>,
+}
+
+/// Reusable per-utterance scratch buffers to avoid allocations inside the token decode loop.
+struct DecoderScratch {
+    normed: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn_out: Vec<f32>,
+    proj: Vec<f32>,
+    fc1_out: Vec<f32>,
+    gated: Vec<f32>,
+    logits: Vec<f32>,
+    scores: Vec<f32>,
+    cos_sin: Vec<(f32, f32)>,
+}
+
+impl DecoderScratch {
+    fn new(
+        hidden_size: usize,
+        intermediate_size: usize,
+        vocab_size: usize,
+        rotary_dim: usize,
+    ) -> Self {
+        Self {
+            normed: vec![0.0; hidden_size],
+            q: vec![0.0; hidden_size],
+            k: vec![0.0; hidden_size],
+            v: vec![0.0; hidden_size],
+            attn_out: vec![0.0; hidden_size],
+            proj: vec![0.0; hidden_size],
+            fc1_out: vec![0.0; intermediate_size * 2],
+            gated: vec![0.0; intermediate_size],
+            logits: vec![0.0; vocab_size],
+            scores: Vec::with_capacity(256),
+            cos_sin: vec![(0.0, 0.0); rotary_dim / 2],
+        }
+    }
 }
 
 impl DecoderLayer {
@@ -54,7 +92,6 @@ impl DecoderLayer {
             num_heads: cfg.num_attention_heads,
             head_dim: cfg.head_dim,
             rotary_dim,
-            rope_theta: cfg.rope_parameters.rope_theta,
             input_ln: take_f32_vec(tensors, &format!("{p}.input_layernorm.weight"), (d,))?,
             post_attn_ln: take_f32_vec(
                 tensors,
@@ -144,97 +181,99 @@ impl DecoderLayer {
 
     fn step(
         &self,
-        x: &[f32],
+        h: &mut [f32],
         pos: usize,
         enc_len: usize,
         cache: &mut LayerCache,
-    ) -> Result<Vec<f32>> {
+        sc: &mut DecoderScratch,
+    ) -> Result<()> {
         let d = self.hidden_size;
-        let normed = layer_norm_rows(x, d, &self.input_ln, 0.0, 1e-5);
+        layer_norm_rows_into(h, d, &self.input_ln, 0.0, 1e-5, &mut sc.normed);
 
-        let mut q = self.self_q.forward_2d(&normed, 1, d)?;
-        let mut k = self.self_k.forward_2d(&normed, 1, d)?;
-        let v = self.self_v.forward_2d(&normed, 1, d)?;
+        self.self_q.forward_1d(&sc.normed, &mut sc.q)?;
+        self.self_k.forward_1d(&sc.normed, &mut sc.k)?;
+        self.self_v.forward_1d(&sc.normed, &mut sc.v)?;
 
-        apply_partial_rope_single(
-            &mut q,
+        apply_rotary_cached(
+            &mut sc.q,
             self.num_heads,
             self.head_dim,
             self.rotary_dim,
-            self.rope_theta,
-            pos,
+            &sc.cos_sin,
         );
-        apply_partial_rope_single(
-            &mut k,
+        apply_rotary_cached(
+            &mut sc.k,
             self.num_heads,
             self.head_dim,
             self.rotary_dim,
-            self.rope_theta,
-            pos,
+            &sc.cos_sin,
         );
 
-        cache.self_k.extend_from_slice(&k);
-        cache.self_v.extend_from_slice(&v);
-        let self_len = pos + 1;
+        cache.self_k.extend_from_slice(&sc.k);
+        cache.self_v.extend_from_slice(&sc.v);
 
-        let self_attn = single_query_attention(
-            &q,
+        single_query_attention_into(
+            &sc.q,
             &cache.self_k,
             &cache.self_v,
-            self_len,
+            pos + 1,
             self.num_heads,
             self.head_dim,
+            &mut sc.scores,
+            &mut sc.attn_out,
         );
-        let self_proj = self.self_o.forward_2d(&self_attn, 1, d)?;
-        let mut h: Vec<f32> = x.iter().zip(&self_proj).map(|(&a, &b)| a + b).collect();
+        self.self_o.forward_1d(&sc.attn_out, &mut sc.proj)?;
+        for (dst, &val) in h.iter_mut().zip(&sc.proj) {
+            *dst += val;
+        }
 
-        // Cross-attention against cached encoder K/V
-        let post = layer_norm_rows(&h, d, &self.post_attn_ln, 0.0, 1e-5);
-        let cq = self.cross_q.forward_2d(&post, 1, d)?;
-        let cross_attn = single_query_attention(
-            &cq,
+        layer_norm_rows_into(h, d, &self.post_attn_ln, 0.0, 1e-5, &mut sc.normed);
+        self.cross_q.forward_1d(&sc.normed, &mut sc.q)?;
+        single_query_attention_into(
+            &sc.q,
             &cache.cross_k,
             &cache.cross_v,
             enc_len,
             self.num_heads,
             self.head_dim,
+            &mut sc.scores,
+            &mut sc.attn_out,
         );
-        let cross_proj = self.cross_o.forward_2d(&cross_attn, 1, d)?;
-        for (dst, &val) in h.iter_mut().zip(&cross_proj) {
+        self.cross_o.forward_1d(&sc.attn_out, &mut sc.proj)?;
+        for (dst, &val) in h.iter_mut().zip(&sc.proj) {
             *dst += val;
         }
 
-        // SwiGLU-style MLP: fc1 -> chunk(2) -> silu(gate) * hidden -> fc2
-        let mlp_in = layer_norm_rows(&h, d, &self.final_ln, 0.0, 1e-5);
-        let fc1_out = self.fc1.forward_2d(&mlp_in, 1, d)?;
-        let (hidden_part, gate_part) = fc1_out.split_at(self.intermediate_size);
-        let mut gate = gate_part.to_vec();
-        silu_inplace(&mut gate);
-        let gated: Vec<f32> = hidden_part
-            .iter()
-            .zip(&gate)
-            .map(|(&a, &b)| a * b)
-            .collect();
-        let mlp_out = self.fc2.forward_2d(&gated, 1, self.intermediate_size)?;
-        for (dst, &val) in h.iter_mut().zip(&mlp_out) {
+        layer_norm_rows_into(h, d, &self.final_ln, 0.0, 1e-5, &mut sc.normed);
+        self.fc1.forward_1d(&sc.normed, &mut sc.fc1_out)?;
+        let (hidden_part, gate_part) = sc.fc1_out.split_at(self.intermediate_size);
+        sc.gated.copy_from_slice(gate_part);
+        silu_inplace(&mut sc.gated);
+        for (dst, &hp) in sc.gated.iter_mut().zip(hidden_part) {
+            *dst *= hp;
+        }
+        self.fc2.forward_1d(&sc.gated, &mut sc.proj)?;
+        for (dst, &val) in h.iter_mut().zip(&sc.proj) {
             *dst += val;
         }
-        Ok(h)
+        Ok(())
     }
 }
 
-fn single_query_attention(
+#[allow(clippy::too_many_arguments)]
+fn single_query_attention_into(
     q: &[f32],
     k_all: &[f32],
     v_all: &[f32],
     kv_len: usize,
     num_heads: usize,
     head_dim: usize,
-) -> Vec<f32> {
+    scores: &mut Vec<f32>,
+    out: &mut [f32],
+) {
     let d = num_heads * head_dim;
     let scaling = (head_dim as f32).powf(-0.5);
-    let mut out = vec![0.0_f32; d];
-    let mut scores = Vec::with_capacity(kv_len);
+    out.fill(0.0);
 
     for h in 0..num_heads {
         let h_off = h * head_dim;
@@ -243,10 +282,9 @@ fn single_query_attention(
         scores.clear();
         for t in 0..kv_len {
             let k_vec = &k_all[t * d + h_off..t * d + h_off + head_dim];
-            let dot: f32 = q_vec.iter().zip(k_vec).map(|(&a, &b)| a * b).sum();
-            scores.push(dot * scaling);
+            scores.push(dot_f32(q_vec, k_vec) * scaling);
         }
-        softmax_inplace(&mut scores);
+        softmax_inplace(scores);
 
         let dst = &mut out[h_off..h_off + head_dim];
         for (t, &prob) in scores.iter().enumerate() {
@@ -256,24 +294,26 @@ fn single_query_attention(
             }
         }
     }
-    out
 }
 
-fn apply_partial_rope_single(
+fn fill_rope_cos_sin(inv_freq: &[f32], pos: usize, out: &mut [(f32, f32)]) {
+    let p = pos as f32;
+    for (&freq, dst) in inv_freq.iter().zip(out.iter_mut()) {
+        let (s, c) = (p * freq).sin_cos();
+        *dst = (c, s);
+    }
+}
+
+fn apply_rotary_cached(
     x: &mut [f32],
     num_heads: usize,
     head_dim: usize,
     rotary_dim: usize,
-    theta: f32,
-    pos: usize,
+    cos_sin: &[(f32, f32)],
 ) {
-    let half = rotary_dim / 2;
     for h in 0..num_heads {
         let head = &mut x[h * head_dim..h * head_dim + rotary_dim];
-        for i in 0..half {
-            let freq = 1.0 / theta.powf((2 * i) as f32 / rotary_dim as f32);
-            let angle = pos as f32 * freq;
-            let (sin_a, cos_a) = angle.sin_cos();
+        for (i, &(cos_a, sin_a)) in cos_sin.iter().enumerate() {
             let x0 = head[2 * i];
             let x1 = head[2 * i + 1];
             head[2 * i] = x0 * cos_a - x1 * sin_a;
@@ -287,6 +327,10 @@ pub struct MoonshineDecoder {
     bos_token_id: u32,
     eos_token_id: u32,
     hidden_size: usize,
+    intermediate_size: usize,
+    vocab_size: usize,
+    rotary_dim: usize,
+    inv_freq: Vec<f32>,
     max_pos: usize,
     pos_emb: Vec<f32>,
     embed_tokens: Vec<f32>,
@@ -303,6 +347,16 @@ impl MoonshineDecoder {
         quant: SttQuantMode,
     ) -> Result<Self> {
         let d = cfg.hidden_size;
+        let rotary_dim = (cfg.head_dim as f32 * cfg.rope_parameters.partial_rotary_factor) as usize;
+        let inv_freq: Vec<f32> = (0..rotary_dim / 2)
+            .map(|i| {
+                1.0 / cfg
+                    .rope_parameters
+                    .rope_theta
+                    .powf((2 * i) as f32 / rotary_dim as f32)
+            })
+            .collect();
+
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for idx in 0..cfg.num_hidden_layers {
             layers.push(DecoderLayer::load(tensors, idx, cfg, quant)?);
@@ -311,6 +365,10 @@ impl MoonshineDecoder {
             bos_token_id: cfg.bos_token_id,
             eos_token_id: cfg.eos_token_id,
             hidden_size: d,
+            intermediate_size: cfg.intermediate_size,
+            vocab_size: cfg.vocab_size,
+            rotary_dim,
+            inv_freq,
             max_pos: cfg.max_position_embeddings,
             pos_emb: take_f32_vec(
                 tensors,
@@ -352,20 +410,36 @@ impl MoonshineDecoder {
             caches.push(layer.init_cross_cache(&adapted, usable_enc_len)?);
         }
 
+        let mut scratch = DecoderScratch::new(
+            self.hidden_size,
+            self.intermediate_size,
+            self.vocab_size,
+            self.rotary_dim,
+        );
+        let mut h = vec![0.0_f32; self.hidden_size];
         let mut tokens = Vec::new();
         let mut current_tok = self.bos_token_id;
 
         for pos in 0..max_tokens.max(1) {
             let emb_off = current_tok as usize * self.hidden_size;
-            let mut h = self.embed_tokens[emb_off..emb_off + self.hidden_size].to_vec();
+            h.copy_from_slice(&self.embed_tokens[emb_off..emb_off + self.hidden_size]);
+            fill_rope_cos_sin(&self.inv_freq, pos, &mut scratch.cos_sin);
 
             for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
-                h = layer.step(&h, pos, usable_enc_len, cache)?;
+                layer.step(&mut h, pos, usable_enc_len, cache, &mut scratch)?;
             }
 
-            let normed = layer_norm_rows(&h, self.hidden_size, &self.final_norm, 0.0, 1e-5);
-            let logits = self.proj_out.forward_2d(&normed, 1, self.hidden_size)?;
-            let next_tok = argmax_u32(&logits);
+            layer_norm_rows_into(
+                &h,
+                self.hidden_size,
+                &self.final_norm,
+                0.0,
+                1e-5,
+                &mut scratch.normed,
+            );
+            self.proj_out
+                .forward_1d(&scratch.normed, &mut scratch.logits)?;
+            let next_tok = argmax_u32(&scratch.logits);
             if next_tok == self.eos_token_id {
                 break;
             }
@@ -396,10 +470,13 @@ mod tests {
     #[test]
     fn partial_rope_rotates_only_rotary_prefix() {
         let mut vec = vec![1.0_f32; 40];
-        apply_partial_rope_single(&mut vec, 1, 40, 32, 10000.0, 3);
-        // Trailing 8 dims must remain untouched.
+        let inv_freq: Vec<f32> = (0..16)
+            .map(|i| 1.0 / 10000.0_f32.powf((2 * i) as f32 / 32.0))
+            .collect();
+        let mut cos_sin = vec![(0.0, 0.0); 16];
+        fill_rope_cos_sin(&inv_freq, 3, &mut cos_sin);
+        apply_rotary_cached(&mut vec, 1, 40, 32, &cos_sin);
         assert!(vec[32..40].iter().all(|&v| (v - 1.0).abs() < 1e-6));
-        // Prefix dims at pos=3 must be rotated away from 1.0.
         assert!((vec[0] - 1.0).abs() > 1e-3);
     }
 }

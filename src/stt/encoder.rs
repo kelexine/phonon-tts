@@ -5,7 +5,7 @@
 use crate::error::Result;
 use crate::stt::config::{MoonshineEncoderConfig, SttQuantMode};
 use crate::stt::layers::{
-    LinearLayer, TensorMap, gelu_inplace, layer_norm_rows, softmax_inplace, take_f32_vec,
+    LinearLayer, TensorMap, dot_f32, gelu_inplace, layer_norm_rows, softmax_inplace, take_f32_vec,
 };
 
 struct EncoderAttention {
@@ -61,8 +61,7 @@ impl EncoderAttention {
                 for t_kv in kv_start..kv_end {
                     let k_vec = &k[t_kv * self.hidden_size + h_off
                         ..t_kv * self.hidden_size + h_off + self.head_dim];
-                    let dot: f32 = q_vec.iter().zip(k_vec).map(|(&a, &b)| a * b).sum();
-                    scores.push(dot * self.scaling);
+                    scores.push(dot_f32(q_vec, k_vec) * self.scaling);
                 }
                 softmax_inplace(&mut scores);
 

@@ -4,7 +4,7 @@
 
 use crate::error::Result;
 use crate::stt::config::{MoonshineEncoderConfig, SttQuantMode};
-use crate::stt::layers::{LinearLayer, TensorMap, silu_inplace, take_f32_vec};
+use crate::stt::layers::{LinearLayer, TensorMap, dot_f32, silu_inplace, take_f32_vec};
 
 /// Causal 1D convolution layer (`left_pad = kernel_size - 1`, `stride = 2`).
 struct CausalConv1d {
@@ -12,8 +12,9 @@ struct CausalConv1d {
     out_channels: usize,
     kernel_size: usize,
     stride: usize,
-    weight: Vec<f32>, // [out_channels, in_channels, kernel_size]
-    bias: Vec<f32>,   // [out_channels]
+    /// Weight permuted at load time to `[out_channels, kernel_size, in_channels]` for contiguous `dot_f32`.
+    weight_oki: Vec<f32>,
+    bias: Vec<f32>, // [out_channels]
 }
 
 impl CausalConv1d {
@@ -25,18 +26,28 @@ impl CausalConv1d {
         kernel_size: usize,
         stride: usize,
     ) -> Result<Self> {
-        let weight = take_f32_vec(
+        let raw = take_f32_vec(
             tensors,
             &format!("{prefix}.weight"),
             (out_channels, in_channels, kernel_size),
         )?;
+        let mut weight_oki = vec![0.0_f32; raw.len()];
+        for oc in 0..out_channels {
+            for ic in 0..in_channels {
+                for k in 0..kernel_size {
+                    let src = (oc * in_channels + ic) * kernel_size + k;
+                    let dst = (oc * kernel_size + k) * in_channels + ic;
+                    weight_oki[dst] = raw[src];
+                }
+            }
+        }
         let bias = take_f32_vec(tensors, &format!("{prefix}.bias"), (out_channels,))?;
         Ok(Self {
             in_channels,
             out_channels,
             kernel_size,
             stride,
-            weight,
+            weight_oki,
             bias,
         })
     }
@@ -65,12 +76,9 @@ impl CausalConv1d {
                 let src_row = &x[t_in * self.in_channels..(t_in + 1) * self.in_channels];
 
                 for (oc, dst) in dst_row.iter_mut().enumerate().take(self.out_channels) {
-                    let mut acc = 0.0_f32;
-                    let w_base = (oc * self.in_channels) * self.kernel_size;
-                    for (ic, &val) in src_row.iter().enumerate() {
-                        acc += val * self.weight[w_base + ic * self.kernel_size + k];
-                    }
-                    *dst += acc;
+                    let w_off = (oc * self.kernel_size + k) * self.in_channels;
+                    let w_slice = &self.weight_oki[w_off..w_off + self.in_channels];
+                    *dst += dot_f32(src_row, w_slice);
                 }
             }
         }
@@ -185,7 +193,7 @@ mod tests {
             out_channels: 1,
             kernel_size: 5,
             stride: 2,
-            weight: vec![1.0; 10],
+            weight_oki: vec![1.0; 10],
             bias: vec![0.0],
         };
         let input = vec![1.0_f32; 8 * 2];

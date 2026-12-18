@@ -1,23 +1,37 @@
 // Author: kelexine <https://github.com/kelexine>
 // Date: 2026-12-18
-// Purpose: Tensor loading, Q8_0 quantization, LayerNorm, activations, and attention primitives for Moonshine.
+// Purpose: Tensor loading, Q8_0 quantization, parallel-accumulator SIMD kernels, and norm primitives.
 
 use std::collections::HashMap;
 
 use xn::nn::Linear;
-use xn::quantized::{GgmlDType, QLinear};
-use xn::{CpuDevice, ModuleT, Shape, Tensor, TypedTensor};
+use xn::quantized::{GgmlDType, QTensor};
+use xn::{CpuDevice, Shape, Tensor, TypedTensor};
 
 use crate::error::{Error, Result};
 use crate::stt::config::SttQuantMode;
 
+/// Minimum output rows before `forward_1d` fans out across worker threads.
+const MATVEC_PARALLEL_THRESHOLD: usize = 4096;
+
 /// Map of tensor names to loaded `xn` typed tensors.
 pub type TensorMap = HashMap<String, TypedTensor<CpuDevice>>;
 
-/// Linear layer supporting either F32 or `Q8_0` quantized weights.
+/// Linear layer supporting either F32 or `Q8_0` quantized weights with zero-alloc `M=1` path.
 pub enum LinearLayer {
-    F32(Linear<f32, CpuDevice>),
-    Q8(QLinear),
+    F32 {
+        linear: Linear<f32, CpuDevice>,
+        weight: Vec<f32>,
+        bias: Option<Vec<f32>>,
+        in_features: usize,
+        out_features: usize,
+    },
+    Q8 {
+        weight: QTensor,
+        bias: Option<Vec<f32>>,
+        in_features: usize,
+        out_features: usize,
+    },
 }
 
 impl LinearLayer {
@@ -35,35 +49,187 @@ impl LinearLayer {
             &format!("{prefix}.weight"),
             (out_features, in_features),
         )?;
-        let mut linear = Linear::new(w);
-        if has_bias {
-            let b = take_f32_tensor(tensors, &format!("{prefix}.bias"), (out_features,))?;
-            linear = linear.with_bias(b);
-        }
+        let bias_vec = if has_bias {
+            Some(take_f32_vec(
+                tensors,
+                &format!("{prefix}.bias"),
+                (out_features,),
+            )?)
+        } else {
+            None
+        };
+
         match quant {
             SttQuantMode::Q8 if in_features.is_multiple_of(32) => {
-                let q = QLinear::from_linear(linear, GgmlDType::Q8_0).map_err(xn_err)?;
-                Ok(Self::Q8(q))
+                let raw = w.to_vec().map_err(xn_err)?;
+                let q_weight =
+                    QTensor::quantize_f32(&raw, w.shape(), GgmlDType::Q8_0).map_err(xn_err)?;
+                Ok(Self::Q8 {
+                    weight: q_weight,
+                    bias: bias_vec,
+                    in_features,
+                    out_features,
+                })
             }
-            SttQuantMode::Q8 | SttQuantMode::F32 => Ok(Self::F32(linear)),
+            SttQuantMode::Q8 | SttQuantMode::F32 => {
+                let weight = w.to_vec().map_err(xn_err)?;
+                let mut linear = Linear::new(w);
+                if let Some(b_slice) = &bias_vec {
+                    let b_tensor = Tensor::from_vec(b_slice.clone(), (out_features,), &CpuDevice)
+                        .map_err(xn_err)?;
+                    linear = linear.with_bias(b_tensor);
+                }
+                Ok(Self::F32 {
+                    linear,
+                    weight,
+                    bias: bias_vec,
+                    in_features,
+                    out_features,
+                })
+            }
         }
     }
 
-    /// Forward pass for `[seq_len, in_features]` flattened row-major input -> `[seq_len, out_features]`.
+    /// Batched forward pass for `[seq_len, in_features]` input -> `[seq_len, out_features]`.
     pub fn forward_2d(
         &self,
         input: &[f32],
         seq_len: usize,
         in_features: usize,
     ) -> Result<Vec<f32>> {
-        let xs =
-            Tensor::from_vec(input.to_vec(), (seq_len, in_features), &CpuDevice).map_err(xn_err)?;
-        let out = match self {
-            Self::F32(l) => l.forward(&xs).map_err(xn_err)?,
-            Self::Q8(q) => q.forward(&xs).map_err(xn_err)?,
+        if seq_len == 1 {
+            let out_dim = match self {
+                Self::F32 { out_features, .. } | Self::Q8 { out_features, .. } => *out_features,
+            };
+            let mut out = vec![0.0_f32; out_dim];
+            self.forward_1d(input, &mut out)?;
+            return Ok(out);
+        }
+
+        match self {
+            Self::F32 { linear, .. } => {
+                let xs = Tensor::from_vec(input.to_vec(), (seq_len, in_features), &CpuDevice)
+                    .map_err(xn_err)?;
+                let out = linear.forward(&xs).map_err(xn_err)?;
+                out.to_vec().map_err(xn_err)
+            }
+            Self::Q8 {
+                weight,
+                bias,
+                out_features,
+                ..
+            } => {
+                let mut out = vec![0.0_f32; seq_len * *out_features];
+                weight
+                    .matmul_t((seq_len, in_features, *out_features), input, &mut out)
+                    .map_err(xn_err)?;
+                if let Some(b) = bias {
+                    for row in out.chunks_exact_mut(*out_features) {
+                        for (dst, &bv) in row.iter_mut().zip(b) {
+                            *dst += bv;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// Zero-allocation matrix-vector multiply for `M = 1` decoder steps.
+    pub fn forward_1d(&self, input: &[f32], out: &mut [f32]) -> Result<()> {
+        match self {
+            Self::F32 {
+                weight,
+                bias,
+                in_features,
+                out_features,
+                ..
+            } => {
+                matvec_f32(
+                    weight,
+                    input,
+                    bias.as_deref(),
+                    *in_features,
+                    *out_features,
+                    out,
+                );
+                Ok(())
+            }
+            Self::Q8 {
+                weight,
+                bias,
+                in_features,
+                out_features,
+            } => {
+                weight
+                    .matmul_t((1, *in_features, *out_features), input, out)
+                    .map_err(xn_err)?;
+                if let Some(b) = bias {
+                    for (dst, &bv) in out.iter_mut().zip(b) {
+                        *dst += bv;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// 8-lane parallel-accumulator dot product (auto-vectorizes to AVX2 `vfmadd231ps`).
+#[inline]
+#[must_use]
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0.0_f32; 8];
+    let (a_chunks, a_rem) = a.as_chunks::<8>();
+    let (b_chunks, b_rem) = b.as_chunks::<8>();
+    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+        for i in 0..8 {
+            acc[i] += ac[i] * bc[i];
+        }
+    }
+    let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
+    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
+        sum += x * y;
+    }
+    sum
+}
+
+fn matvec_f32(
+    weight: &[f32],
+    x: &[f32],
+    bias: Option<&[f32]>,
+    k: usize,
+    n: usize,
+    out: &mut [f32],
+) {
+    if n >= MATVEC_PARALLEL_THRESHOLD {
+        let threads = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4)
+            .min(8);
+        let chunk_rows = n.div_ceil(threads);
+        std::thread::scope(|s| {
+            for (chunk_idx, out_chunk) in out.chunks_mut(chunk_rows).enumerate() {
+                let row_start = chunk_idx * chunk_rows;
+                let w_slice = &weight[row_start * k..(row_start + out_chunk.len()) * k];
+                let b_slice = bias.map(|b| &b[row_start..row_start + out_chunk.len()]);
+                s.spawn(move || matvec_rows(w_slice, x, b_slice, k, out_chunk));
+            }
+        });
+    } else {
+        matvec_rows(weight, x, bias, k, out);
+    }
+}
+
+#[inline]
+fn matvec_rows(weight: &[f32], x: &[f32], bias: Option<&[f32]>, k: usize, out: &mut [f32]) {
+    for (row_idx, dst) in out.iter_mut().enumerate() {
+        let row = &weight[row_idx * k..(row_idx + 1) * k];
+        let val = dot_f32(row, x);
+        *dst = match bias {
+            Some(b) => val + b[row_idx],
+            None => val,
         };
-        let data = out.to_vec().map_err(xn_err)?;
-        Ok(data)
     }
 }
 
@@ -102,15 +268,15 @@ pub fn xn_err(err: xn::Error) -> Error {
     Error::Server(format!("xn tensor error: {err}"))
 }
 
-/// Apply LayerNorm over each row of length `dim` with optional `unit_offset` (`gamma + 1.0`).
-pub fn layer_norm_rows(
+/// Apply LayerNorm over each row of length `dim` into `out` (zero-alloc for single-row steps).
+pub fn layer_norm_rows_into(
     x: &[f32],
     dim: usize,
     gamma: &[f32],
     unit_offset: f32,
     eps: f32,
-) -> Vec<f32> {
-    let mut out = vec![0.0_f32; x.len()];
+    out: &mut [f32],
+) {
     for (src, dst) in x.chunks_exact(dim).zip(out.chunks_exact_mut(dim)) {
         let mean = src.iter().sum::<f32>() / dim as f32;
         let var = src
@@ -126,6 +292,18 @@ pub fn layer_norm_rows(
             dst[i] = (src[i] - mean) * inv_std * (gamma[i] + unit_offset);
         }
     }
+}
+
+/// Apply LayerNorm over each row of length `dim`, returning a new buffer.
+pub fn layer_norm_rows(
+    x: &[f32],
+    dim: usize,
+    gamma: &[f32],
+    unit_offset: f32,
+    eps: f32,
+) -> Vec<f32> {
+    let mut out = vec![0.0_f32; x.len()];
+    layer_norm_rows_into(x, dim, gamma, unit_offset, eps, &mut out);
     out
 }
 
@@ -179,6 +357,14 @@ pub fn softmax_inplace(logits: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dot_f32_matches_scalar_reference() {
+        let a: Vec<f32> = (0..40).map(|i| (i as f32) * 0.1).collect();
+        let b: Vec<f32> = (0..40).map(|i| (39 - i) as f32 * 0.05).collect();
+        let expected: f32 = a.iter().zip(&b).map(|(&x, &y)| x * y).sum();
+        assert!((dot_f32(&a, &b) - expected).abs() < 1e-4);
+    }
 
     #[test]
     fn layer_norm_unit_offset_normalizes_zero_mean_unit_var() {
