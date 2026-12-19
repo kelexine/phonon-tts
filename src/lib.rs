@@ -4,6 +4,8 @@
 
 pub mod capture;
 pub mod config;
+#[cfg(feature = "download")]
+pub mod download;
 pub mod engine;
 pub mod error;
 

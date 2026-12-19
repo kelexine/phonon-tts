@@ -1,46 +1,77 @@
 # phonon-tts
 
-> Local streaming Phonon TTS engine, live audio pipe, and OpenAI + WebSocket server in pure Rust.
+> Local streaming Phonon TTS + Moonshine STT engine, live audio pipe, OpenAI/WebSocket server, and voice-chat loop in pure Rust.
 
 ## What is this?
-`phonon-tts` wraps the `ptts` (`0.9.0`) runtime for `gradium/phonon-4.5m-en-9voices` into a modular Rust library, live CLI/pipe player, and local HTTP + WebSocket server. It runs on CPU out of the box with 8-bit quantized weights (`weights/model.q8.gguf`, 11.5 MB) and streams 24 kHz mono speech as it is generated.
+`phonon-tts` combines `ptts` (`0.9.0`) for `gradium/phonon-4.5m-en-9voices` text-to-speech with a custom pure-Rust `xn`-based runtime for `moonshine-ai/moonshine-streaming-tiny` speech-to-text. It supports pre-quantized `Q8_0` GGUF weights, multi-format audio decoding (`symphonia`), live `cpal` audio I/O, OpenAI-compatible HTTP/WebSocket endpoints, and an interactive voice-in -> LLM -> voice-out loop.
 
 ## Features
-- **Pure-Rust library (`phonon_tts`)**: `TtsEngine` + `TextChunker` for incremental LLM/agent token streaming.
-- **Live audio playback (`cpal`)**: Cross-platform streaming playback with automatic sample-rate adaptation.
-- **Streaming `pipe` mode**: Pipe any LLM CLI or agent stdout directly into `phonon-tts pipe` and hear speech on the fly.
-- **OpenAI-compatible HTTP server**: `POST /v1/audio/speech` (`wav` / `pcm`), `GET /v1/voices`, `GET /v1/models`, `GET /health`.
-- **Bidirectional WebSocket (`/ws/tts`)**: Stream text deltas in, receive binary 16-bit LE PCM frames out.
+- **TTS Engine (`src/engine/`)**: Wraps `ptts::Synth` with built-in voice aliases, fast voice/text validation, streaming `TextChunker`, and in-memory PCM/WAV encoders.
+- **Custom STT Engine (`src/stt/`)**: Pure-Rust Moonshine Streaming Tiny (CMVN/asinh/causal Conv1d frontend, 6-layer sliding-window encoder, 6-layer partial-RoPE cross-attention decoder) with AVX2/FMA `dot_f32`, zero-alloc `M=1` matvec, 20s quiet-valley chunking, n-gram repetition guard, and direct `Q8_0` GGUF loading.
+- **Quantization (`quantize-stt`)**: Converts upstream `model.safetensors` (`169 MB`) into [`kelexine/moonshine-streaming-tiny-q8`](https://huggingface.co/kelexine/moonshine-streaming-tiny-q8) (`model.q8.gguf`, `83.61 MB`, `97/161` tensors in `Q8_0`).
+- **Model Downloader (`download`)**: Pure-Rust Hugging Face downloader supporting `HF_TOKEN` / `~/.cache/huggingface/token` with clear gated-access errors for `gradium/phonon-4.5m-en-9voices`.
+- **Multi-format Audio Input (`src/capture/`)**: Pure-Rust decoding of WAV, MP3, FLAC, OGG/Vorbis, and AAC/M4A via `symphonia` + live `cpal` 16 kHz microphone capture with RMS VAD.
+- **OpenAI + WebSocket Server (`src/server/`)**: `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`, `GET /v1/voices`, `GET /v1/models`, `GET /health`, `GET /ws/tts`, and `GET /ws/stt`.
+- **Live Voice Chat (`voice-chat`)**: Full-duplex mic -> Moonshine STT -> streaming OpenAI-compatible LLM (`llama-server`, Ollama, etc.) -> `phonon-tts` live speaker output.
 
 ## Installation
 ```sh
 cargo build --release
 ```
 
-Model weights live in `weights/` (already populated from `gradium/phonon-4.5m-en-9voices`).
+## Downloading Models
+Authenticate first if you need the gated TTS weights (`hf auth login` or `export HF_TOKEN=...`):
+
+```sh
+# Download both Phonon TTS and pre-quantized Moonshine Q8_0 GGUF
+target/release/phonon-tts download all
+
+# Or individually
+target/release/phonon-tts download tts
+target/release/phonon-tts download stt
+
+# Or download upstream F32 safetensors and quantize locally
+target/release/phonon-tts download stt --stt-upstream
+target/release/phonon-tts quantize-stt
+```
 
 ## Usage
 
 ### List built-in voices
 ```sh
-cargo run --release -- voices
+target/release/phonon-tts voices
 ```
 
 ### Speak live or write a WAV file
 ```sh
-cargo run --release -- say --voice Harper "Hello from Phonon."
-cargo run --release -- say "Hello from Phonon." -o out.wav
+target/release/phonon-tts say --voice Harper "Hello from Phonon."
+target/release/phonon-tts say --voice Sterling "$(cat inputs/Madara-speech.txt)"
+target/release/phonon-tts say "Hello from Phonon." -o out.wav
+```
+
+### Transcribe audio files or live microphone
+```sh
+target/release/phonon-tts transcribe --stt-quant q8 path/to/audio.mp3
+target/release/phonon-tts transcribe --mic --stt-quant q8
 ```
 
 ### Stream from stdin / LLM pipe
 ```sh
 printf "Hello kelexine. This speaks sentence by sentence.\n/voice Harper\nNow in Harper's voice.\n" \
-  | cargo run --release -- pipe
+  | target/release/phonon-tts pipe
+```
+
+### Full-duplex voice chat
+```sh
+target/release/phonon-tts voice-chat \
+  --llm-url http://127.0.0.1:8081/v1/chat/completions \
+  --model local-model \
+  --voice Harper
 ```
 
 ### Start OpenAI + WebSocket server
 ```sh
-cargo run --release -- serve --host 127.0.0.1 --port 8080
+target/release/phonon-tts serve --host 127.0.0.1 --port 8080
 ```
 
 ```sh
@@ -48,13 +79,20 @@ curl -s http://127.0.0.1:8080/v1/audio/speech \
   -H "Content-Type: application/json" \
   -d '{"input":"Hello from the local OpenAI endpoint.","voice":"Tilly","response_format":"wav"}' \
   --output speech.wav
+
+curl -s -F "file=@speech.wav" http://127.0.0.1:8080/v1/audio/transcriptions
 ```
 
 ## Architecture
-- `src/engine/`: `ptts::Synth` wrapper, voice alias registration, `TextChunker`, PCM/WAV encoders.
-- `src/playback/`: `cpal` real-time audio sink (gated by `playback` feature).
-- `src/server/`: `axum` OpenAI HTTP + `/ws/tts` WebSocket server (gated by `server` feature).
-- `src/cli/`: `say`, `pipe`, `serve`, and `voices` subcommands.
+- `src/engine/`: `ptts::Synth` wrapper, voice validation/aliases, `TextChunker`, PCM/WAV encoders.
+- `src/stt/`: Custom pure-Rust Moonshine Streaming Tiny runtime + `Q8_0` GGUF writer/loader.
+- `src/download.rs`: Hugging Face model downloader with gated-access diagnostics.
+- `src/playback/`: `cpal` 24 kHz live audio output sink (`playback` feature).
+- `src/capture/`: `symphonia` multi-format decoder (`stt` feature) + `cpal` 16 kHz mic capture (`playback` feature).
+- `src/server/`: `axum` OpenAI HTTP + `/ws/tts` + `/ws/stt` WebSocket server (`server` feature).
+- `src/cli/`: `download`, `quantize-stt`, `say`, `pipe`, `transcribe`, `voice-chat`, `serve`, and `voices`.
 
 ## License
-Code in this repository is licensed under `MIT OR Apache-2.0`. The `gradium/phonon-4.5m-en-9voices` model weights in `weights/` are licensed under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) (non-commercial use only).
+Code in this repository is licensed under `MIT OR Apache-2.0`.
+- `gradium/phonon-4.5m-en-9voices` weights are licensed under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) (non-commercial use only).
+- `moonshine-ai/moonshine-streaming-tiny` and [`kelexine/moonshine-streaming-tiny-q8`](https://huggingface.co/kelexine/moonshine-streaming-tiny-q8) are licensed under the **MIT License**.

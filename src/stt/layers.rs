@@ -3,10 +3,14 @@
 // Purpose: Tensor loading, Q8_0 quantization, parallel-accumulator SIMD kernels, and norm primitives.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
+use std::sync::Arc;
 
 use xn::nn::Linear;
-use xn::quantized::{GgmlDType, QTensor};
-use xn::{CpuDevice, Shape, Tensor, TypedTensor};
+use xn::quantized::{GgmlDType, QTensor, gguf_file};
+use xn::{CpuDevice, Shape, Tensor};
 
 use crate::error::{Error, Result};
 use crate::stt::config::SttQuantMode;
@@ -14,8 +18,44 @@ use crate::stt::config::SttQuantMode;
 /// Minimum output rows before `forward_1d` fans out across worker threads.
 const MATVEC_PARALLEL_THRESHOLD: usize = 4096;
 
-/// Map of tensor names to loaded `xn` typed tensors.
-pub type TensorMap = HashMap<String, TypedTensor<CpuDevice>>;
+/// Unified weight entry loaded from either `model.safetensors` (`F32`) or `model.q8.gguf` (`Q`).
+pub enum WeightEntry {
+    F32(Tensor<f32, CpuDevice>),
+    Q(Arc<QTensor>),
+}
+
+/// Map of tensor names to loaded `F32` or pre-quantized `QTensor` entries.
+pub type TensorMap = HashMap<String, WeightEntry>;
+
+/// Load all tensors from a `safetensors` checkpoint as `F32` entries.
+pub fn load_safetensors_map(path: &Path) -> Result<TensorMap> {
+    let raw = xn::safetensors::load_from_file(path, &CpuDevice).map_err(xn_err)?;
+    let mut map = HashMap::with_capacity(raw.len());
+    for (name, typed) in raw {
+        let tensor = typed.to::<f32>().map_err(xn_err)?;
+        map.insert(name, WeightEntry::F32(tensor));
+    }
+    Ok(map)
+}
+
+/// Load all tensors from a `GGUF` checkpoint, preserving pre-quantized `Q8_0` blocks.
+pub fn load_gguf_map(path: &Path) -> Result<TensorMap> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let content = gguf_file::Content::read(&mut reader).map_err(xn_err)?;
+    let names: Vec<String> = content.tensor_infos.keys().cloned().collect();
+    let mut map = HashMap::with_capacity(names.len());
+    for name in names {
+        let qtensor = content.tensor(&mut reader, &name).map_err(xn_err)?;
+        if qtensor.dtype() == GgmlDType::F32 {
+            let tensor = qtensor.to_tensor().map_err(xn_err)?;
+            map.insert(name, WeightEntry::F32(tensor));
+        } else {
+            map.insert(name, WeightEntry::Q(Arc::new(qtensor)));
+        }
+    }
+    Ok(map)
+}
 
 /// Linear layer supporting either F32 or `Q8_0` quantized weights with zero-alloc `M=1` path.
 pub enum LinearLayer {
@@ -27,7 +67,7 @@ pub enum LinearLayer {
         out_features: usize,
     },
     Q8 {
-        weight: QTensor,
+        weight: Arc<QTensor>,
         bias: Option<Vec<f32>>,
         in_features: usize,
         out_features: usize,
@@ -35,7 +75,7 @@ pub enum LinearLayer {
 }
 
 impl LinearLayer {
-    /// Load a `Linear` weight (and optional bias) from `tensors`, quantizing if requested.
+    /// Load a `Linear` weight (and optional bias) from `tensors`, reusing pre-quantized GGUF blocks when present.
     pub fn load(
         tensors: &TensorMap,
         prefix: &str,
@@ -44,11 +84,10 @@ impl LinearLayer {
         has_bias: bool,
         quant: SttQuantMode,
     ) -> Result<Self> {
-        let w = take_f32_tensor(
-            tensors,
-            &format!("{prefix}.weight"),
-            (out_features, in_features),
-        )?;
+        let w_name = format!("{prefix}.weight");
+        let entry = tensors
+            .get(&w_name)
+            .ok_or_else(|| Error::InvalidArgument(format!("missing tensor '{w_name}'")))?;
         let bias_vec = if has_bias {
             Some(take_f32_vec(
                 tensors,
@@ -59,33 +98,65 @@ impl LinearLayer {
             None
         };
 
-        match quant {
-            SttQuantMode::Q8 if in_features.is_multiple_of(32) => {
-                let raw = w.to_vec().map_err(xn_err)?;
-                let q_weight =
-                    QTensor::quantize_f32(&raw, w.shape(), GgmlDType::Q8_0).map_err(xn_err)?;
-                Ok(Self::Q8 {
-                    weight: q_weight,
-                    bias: bias_vec,
-                    in_features,
-                    out_features,
-                })
-            }
-            SttQuantMode::Q8 | SttQuantMode::F32 => {
-                let weight = w.to_vec().map_err(xn_err)?;
-                let mut linear = Linear::new(w);
-                if let Some(b_slice) = &bias_vec {
-                    let b_tensor = Tensor::from_vec(b_slice.clone(), (out_features,), &CpuDevice)
-                        .map_err(xn_err)?;
-                    linear = linear.with_bias(b_tensor);
+        let expected = Shape::from((out_features, in_features));
+        match entry {
+            WeightEntry::Q(qtensor) => {
+                if qtensor.shape() != &expected {
+                    return Err(Error::InvalidArgument(format!(
+                        "tensor '{w_name}' shape mismatch: expected {expected:?}, got {:?}",
+                        qtensor.shape()
+                    )));
                 }
-                Ok(Self::F32 {
-                    linear,
-                    weight,
-                    bias: bias_vec,
-                    in_features,
-                    out_features,
-                })
+                match quant {
+                    SttQuantMode::Q8 => Ok(Self::Q8 {
+                        weight: Arc::clone(qtensor),
+                        bias: bias_vec,
+                        in_features,
+                        out_features,
+                    }),
+                    SttQuantMode::F32 => {
+                        let weight = qtensor.dequantize().map_err(xn_err)?;
+                        build_f32_linear(weight, expected, bias_vec, in_features, out_features)
+                    }
+                }
+            }
+            WeightEntry::F32(w) => {
+                if w.shape() != &expected {
+                    return Err(Error::InvalidArgument(format!(
+                        "tensor '{w_name}' shape mismatch: expected {expected:?}, got {:?}",
+                        w.shape()
+                    )));
+                }
+                match quant {
+                    SttQuantMode::Q8 if in_features.is_multiple_of(32) => {
+                        let raw = w.to_vec().map_err(xn_err)?;
+                        let q_weight = QTensor::quantize_f32(&raw, w.shape(), GgmlDType::Q8_0)
+                            .map_err(xn_err)?;
+                        Ok(Self::Q8 {
+                            weight: Arc::new(q_weight),
+                            bias: bias_vec,
+                            in_features,
+                            out_features,
+                        })
+                    }
+                    SttQuantMode::Q8 | SttQuantMode::F32 => {
+                        let weight = w.to_vec().map_err(xn_err)?;
+                        let mut linear = Linear::new(w.clone());
+                        if let Some(b_slice) = &bias_vec {
+                            let b_tensor =
+                                Tensor::from_vec(b_slice.clone(), (out_features,), &CpuDevice)
+                                    .map_err(xn_err)?;
+                            linear = linear.with_bias(b_tensor);
+                        }
+                        Ok(Self::F32 {
+                            linear,
+                            weight,
+                            bias: bias_vec,
+                            in_features,
+                            out_features,
+                        })
+                    }
+                }
             }
         }
     }
@@ -233,17 +304,43 @@ fn matvec_rows(weight: &[f32], x: &[f32], bias: Option<&[f32]>, k: usize, out: &
     }
 }
 
-/// Extract an `f32` `xn::Tensor` of an expected shape from the loaded safetensors map.
+fn build_f32_linear(
+    weight: Vec<f32>,
+    shape: Shape,
+    bias_vec: Option<Vec<f32>>,
+    in_features: usize,
+    out_features: usize,
+) -> Result<LinearLayer> {
+    let w_tensor = Tensor::from_vec(weight.clone(), shape, &CpuDevice).map_err(xn_err)?;
+    let mut linear = Linear::new(w_tensor);
+    if let Some(b_slice) = &bias_vec {
+        let b_tensor =
+            Tensor::from_vec(b_slice.clone(), (out_features,), &CpuDevice).map_err(xn_err)?;
+        linear = linear.with_bias(b_tensor);
+    }
+    Ok(LinearLayer::F32 {
+        linear,
+        weight,
+        bias: bias_vec,
+        in_features,
+        out_features,
+    })
+}
+
+/// Extract an `f32` `xn::Tensor` of an expected shape from the loaded weight map.
 pub fn take_f32_tensor(
     tensors: &TensorMap,
     name: &str,
     expected_shape: impl Into<Shape>,
 ) -> Result<Tensor<f32, CpuDevice>> {
     let expected = expected_shape.into();
-    let typed = tensors
+    let entry = tensors
         .get(name)
         .ok_or_else(|| Error::InvalidArgument(format!("missing tensor '{name}'")))?;
-    let tensor = typed.to::<f32>().map_err(xn_err)?;
+    let tensor = match entry {
+        WeightEntry::F32(t) => t.clone(),
+        WeightEntry::Q(q) => q.to_tensor().map_err(xn_err)?,
+    };
     if tensor.shape() != &expected {
         return Err(Error::InvalidArgument(format!(
             "tensor '{name}' shape mismatch: expected {expected:?}, got {:?}",

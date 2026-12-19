@@ -2,7 +2,11 @@
 // Date: 2026-12-18
 // Purpose: CLI argument definitions and subcommand dispatch.
 
+#[cfg(feature = "download")]
+pub mod download;
 pub mod pipe;
+#[cfg(feature = "stt")]
+pub mod quantize;
 pub mod say;
 pub mod serve;
 #[cfg(feature = "stt")]
@@ -73,6 +77,12 @@ pub enum Command {
     VoiceChat(voice_chat::VoiceChatArgs),
     /// Run the OpenAI-compatible HTTP (TTS + STT) and WebSocket streaming server.
     Serve(serve::ServeArgs),
+    /// Download TTS and/or STT models from Hugging Face (checks gated access).
+    #[cfg(feature = "download")]
+    Download(download::DownloadArgs),
+    /// Quantize Moonshine Streaming `model.safetensors` into a compact `Q8_0` GGUF file.
+    #[cfg(feature = "stt")]
+    QuantizeStt(quantize::QuantizeSttArgs),
     /// List all built-in voices.
     Voices,
 }
@@ -88,6 +98,10 @@ pub fn run(cli: Cli) -> Result<()> {
         #[cfg(feature = "voice-chat")]
         Command::VoiceChat(args) => voice_chat::run(&engine_cfg, &args),
         Command::Serve(args) => serve::run(&engine_cfg, &args),
+        #[cfg(feature = "download")]
+        Command::Download(args) => download::run(&args),
+        #[cfg(feature = "stt")]
+        Command::QuantizeStt(args) => quantize::run(&args),
         Command::Voices => {
             print_voices();
             Ok(())

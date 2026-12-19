@@ -6,14 +6,13 @@ use std::fs;
 use std::sync::Arc;
 
 use tokenizers::Tokenizer;
-use xn::CpuDevice;
 
 use crate::error::{Error, Result};
-use crate::stt::config::{MoonshineModelConfig, SttConfig};
+use crate::stt::config::{MoonshineModelConfig, SttConfig, SttQuantMode};
 use crate::stt::decoder::MoonshineDecoder;
 use crate::stt::encoder::MoonshineEncoder;
 use crate::stt::frontend::AudioFrontend;
-use crate::stt::layers::xn_err;
+use crate::stt::layers::{load_gguf_map, load_safetensors_map};
 
 struct MoonshineInner {
     sample_rate: u32,
@@ -39,17 +38,31 @@ pub struct SttEngine {
 }
 
 impl SttEngine {
-    /// Load `config.json`, `model.safetensors`, and `tokenizer.json` from `cfg.model_dir`.
+    /// Load `config.json`, `model.q8.gguf` (preferred for `Q8`) or `model.safetensors`, and `tokenizer.json`.
     pub fn load(cfg: &SttConfig) -> Result<Self> {
         let config_path = cfg.model_dir.join("config.json");
-        let weights_path = cfg.model_dir.join("model.safetensors");
+        let gguf_path = cfg.model_dir.join("model.q8.gguf");
+        let safetensors_path = cfg.model_dir.join("model.safetensors");
         let tokenizer_path = cfg.model_dir.join("tokenizer.json");
 
         let config_raw = fs::read_to_string(&config_path)?;
         let model_cfg: MoonshineModelConfig = serde_json::from_str(&config_raw)
             .map_err(|e| Error::InvalidArgument(format!("invalid moonshine config.json: {e}")))?;
 
-        let tensors = xn::safetensors::load_from_file(&weights_path, &CpuDevice).map_err(xn_err)?;
+        let tensors = if cfg.quant == SttQuantMode::Q8 && gguf_path.exists() {
+            tracing::info!(path = %gguf_path.display(), "loading pre-quantized Moonshine Q8_0 GGUF");
+            load_gguf_map(&gguf_path)?
+        } else if safetensors_path.exists() {
+            load_safetensors_map(&safetensors_path)?
+        } else if gguf_path.exists() {
+            tracing::info!(path = %gguf_path.display(), "loading Moonshine GGUF");
+            load_gguf_map(&gguf_path)?
+        } else {
+            return Err(Error::InvalidArgument(format!(
+                "no model.q8.gguf or model.safetensors found in {}",
+                cfg.model_dir.display()
+            )));
+        };
         let frontend = AudioFrontend::load(&tensors, &model_cfg.encoder_config, cfg.quant)?;
         let encoder = MoonshineEncoder::load(&tensors, &model_cfg.encoder_config, cfg.quant)?;
         let decoder = MoonshineDecoder::load(&tensors, &model_cfg, cfg.quant)?;

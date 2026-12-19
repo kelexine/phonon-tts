@@ -8,6 +8,8 @@ pub mod encoder;
 pub mod engine;
 pub mod frontend;
 pub mod layers;
+pub mod quant;
 
 pub use config::{DEFAULT_STT_WEIGHTS_DIR, SttConfig, SttQuantMode};
 pub use engine::SttEngine;
+pub use quant::{QuantizeSummary, quantize_moonshine_to_q8_gguf, validate_gguf_header};

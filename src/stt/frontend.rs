@@ -106,7 +106,8 @@ impl AudioFrontend {
     ) -> Result<Self> {
         let frame_len =
             (f32::from(cfg.sample_rate as u16) * cfg.frame_ms / 1000.0).round() as usize;
-        let log_k = take_f32_vec(tensors, "model.encoder.embedder.comp.log_k", ())?;
+        let log_k = take_f32_vec(tensors, "model.encoder.embedder.comp.log_k", ())
+            .or_else(|_| take_f32_vec(tensors, "model.encoder.embedder.comp.log_k", (1,)))?;
         let comp_scale = log_k[0].exp();
 
         let linear = LinearLayer::load(
