@@ -98,7 +98,7 @@ fn build_input_stream(
             config,
             move |data: &[u16], _| {
                 emit_mono(data, channels, &mut resampler, &tx, |s| {
-                    (f32::from(s) / f32::from(u16::MAX)) * 2.0 - 1.0
+                    (f32::from(s) - 32_768.0) / 32_768.0
                 });
             },
             err_fn,
@@ -138,26 +138,31 @@ pub struct UtteranceSegmenter {
     pre_roll: VecDeque<f32>,
     pre_roll_samples: usize,
     in_speech: bool,
+    speech_samples: usize,
     silent_samples: usize,
     rms_threshold: f32,
     hangover_samples: usize,
-    min_utterance_samples: usize,
+    min_speech_samples: usize,
+    max_utterance_samples: usize,
 }
 
 impl UtteranceSegmenter {
-    /// Create a segmenter tuned for 16 kHz speech (`200 ms` pre-roll, `~850 ms` silence hangover).
+    /// Create a segmenter tuned for 16 kHz speech (`200 ms` pre-roll, `850 ms` hangover, `20 s` cap).
     #[must_use]
     pub fn new(sample_rate: u32) -> Self {
-        let pre_roll_samples = (sample_rate as usize * 200) / 1000;
+        let sr = sample_rate as usize;
+        let pre_roll_samples = (sr * 200) / 1000;
         Self {
             buffer: Vec::new(),
             pre_roll: VecDeque::with_capacity(pre_roll_samples),
             pre_roll_samples,
             in_speech: false,
+            speech_samples: 0,
             silent_samples: 0,
             rms_threshold: 0.015,
-            hangover_samples: (sample_rate as usize * 85) / 100,
-            min_utterance_samples: sample_rate as usize / 3,
+            hangover_samples: (sr * 85) / 100,
+            min_speech_samples: sr / 3,
+            max_utterance_samples: sr * 20,
         }
     }
 
@@ -166,28 +171,41 @@ impl UtteranceSegmenter {
         if chunk.is_empty() {
             return None;
         }
-        let rms = (chunk.iter().map(|&s| s * s).sum::<f32>() / chunk.len() as f32).sqrt();
+        // Remove per-chunk DC offset and sanitize non-finite samples before measuring RMS.
+        let mean = chunk.iter().filter(|v| v.is_finite()).copied().sum::<f32>()
+            / chunk.len().max(1) as f32;
+        let rms = (chunk
+            .iter()
+            .map(|&s| {
+                let centered = if s.is_finite() { s - mean } else { 0.0 };
+                centered * centered
+            })
+            .sum::<f32>()
+            / chunk.len() as f32)
+            .sqrt();
 
         if rms >= self.rms_threshold {
             if !self.in_speech {
                 self.in_speech = true;
+                self.speech_samples = 0;
                 self.buffer.extend(self.pre_roll.drain(..));
             }
             self.silent_samples = 0;
+            self.speech_samples += chunk.len();
             self.buffer.extend_from_slice(chunk);
+            if self.buffer.len() >= self.max_utterance_samples {
+                return self.finish_utterance();
+            }
             return None;
         }
 
         if self.in_speech {
             self.buffer.extend_from_slice(chunk);
             self.silent_samples += chunk.len();
-            if self.silent_samples >= self.hangover_samples {
-                self.in_speech = false;
-                self.silent_samples = 0;
-                if self.buffer.len() >= self.min_utterance_samples {
-                    return Some(std::mem::take(&mut self.buffer));
-                }
-                self.buffer.clear();
+            if self.silent_samples >= self.hangover_samples
+                || self.buffer.len() >= self.max_utterance_samples
+            {
+                return self.finish_utterance();
             }
         } else {
             self.push_pre_roll(chunk);
@@ -200,7 +218,21 @@ impl UtteranceSegmenter {
         self.buffer.clear();
         self.pre_roll.clear();
         self.in_speech = false;
+        self.speech_samples = 0;
         self.silent_samples = 0;
+    }
+
+    fn finish_utterance(&mut self) -> Option<Vec<f32>> {
+        let had_enough_speech = self.speech_samples >= self.min_speech_samples;
+        self.in_speech = false;
+        self.speech_samples = 0;
+        self.silent_samples = 0;
+        if had_enough_speech {
+            Some(std::mem::take(&mut self.buffer))
+        } else {
+            self.buffer.clear();
+            None
+        }
     }
 
     fn push_pre_roll(&mut self, chunk: &[f32]) {
@@ -222,7 +254,10 @@ mod tests {
     const RATE: u32 = 16_000;
 
     fn loud(samples: usize) -> Vec<f32> {
-        vec![0.3; samples]
+        // Alternating sign avoids zeroing out after per-chunk DC mean removal.
+        (0..samples)
+            .map(|i| if i % 2 == 0 { 0.3 } else { -0.3 })
+            .collect()
     }
 
     fn silence(samples: usize) -> Vec<f32> {
@@ -236,6 +271,34 @@ mod tests {
         assert!(seg.push(&silence(4_000)).is_none());
         let utterance = seg.push(&silence(12_000)).expect("hangover elapsed");
         assert!(utterance.len() >= 8_000);
+    }
+
+    #[test]
+    fn rejects_short_click_even_after_hangover() {
+        let mut seg = UtteranceSegmenter::new(RATE);
+        assert!(seg.push(&loud(500)).is_none()); // ~31 ms click (< 333 ms min speech)
+        assert!(seg.push(&silence(16_000)).is_none());
+    }
+
+    #[test]
+    fn caps_utterance_length_under_continuous_noise() {
+        let mut seg = UtteranceSegmenter::new(RATE);
+        let mut emitted = None;
+        for _ in 0..25 {
+            if let Some(u) = seg.push(&loud(16_000)) {
+                emitted = Some(u);
+                break;
+            }
+        }
+        let u = emitted.expect("max utterance cap should flush");
+        assert_eq!(u.len(), RATE as usize * 20);
+    }
+
+    #[test]
+    fn ignores_pure_dc_offset_as_silence() {
+        let mut seg = UtteranceSegmenter::new(RATE);
+        assert!(seg.push(&vec![0.2; 16_000]).is_none());
+        assert!(seg.push(&silence(16_000)).is_none());
     }
 
     #[test]
