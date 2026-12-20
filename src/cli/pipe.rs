@@ -1,5 +1,5 @@
 // Author: kelexine <https://github.com/kelexine>
-// Date: 2026-12-18
+// Date: 2026-12-19
 // Purpose: Streaming stdin/LLM pipe subcommand (`pipe`) for speaking text on the fly.
 
 use std::io::{self, BufRead};
@@ -57,7 +57,8 @@ fn run_playback_pipe(engine_cfg: &EngineConfig, args: &PipeArgs) -> Result<()> {
         }
 
         let mut phrases = chunker.push(&line);
-        phrases.extend(chunker.push("\n"));
+        // A lone newline is a soft wrap; a paragraph break makes each input line its own unit.
+        phrases.extend(chunker.push("\n\n"));
         for phrase in phrases {
             speak_phrase(&engine, &player, &phrase, active_voice.as_deref())?;
         }
