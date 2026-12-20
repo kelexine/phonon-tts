@@ -18,7 +18,7 @@ use crate::stt::config::SttQuantMode;
 /// Minimum output rows before `forward_1d` fans out across worker threads.
 const MATVEC_PARALLEL_THRESHOLD: usize = 4096;
 
-/// Unified weight entry loaded from either `model.safetensors` (`F32`) or `model.q8.gguf` (`Q`).
+/// Unified weight entry loaded from either `model.safetensors` (`F32`) or `moonshine-streaming-tiny-Q8_0.gguf` (`Q`).
 pub enum WeightEntry {
     F32(Tensor<f32, CpuDevice>),
     Q(Arc<QTensor>),

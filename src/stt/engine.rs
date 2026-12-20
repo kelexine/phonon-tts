@@ -37,11 +37,25 @@ pub struct SttEngine {
     inner: Arc<MoonshineInner>,
 }
 
+/// Preferred pre-quantized GGUF filename (uses Hugging Face `Q8_0` auto-detection tag).
+const STT_GGUF_NAME: &str = "moonshine-streaming-tiny-Q8_0.gguf";
+
+/// Legacy pre-quantized GGUF filename kept as a read fallback for existing local installs.
+const LEGACY_STT_GGUF_NAME: &str = "model.q8.gguf";
+
 impl SttEngine {
-    /// Load `config.json`, `model.q8.gguf` (preferred for `Q8`) or `model.safetensors`, and `tokenizer.json`.
+    /// Load `config.json`, `moonshine-streaming-tiny-Q8_0.gguf` (preferred for `Q8`, falling back
+    /// to legacy `model.q8.gguf`) or `model.safetensors`, and `tokenizer.json`.
     pub fn load(cfg: &SttConfig) -> Result<Self> {
         let config_path = cfg.model_dir.join("config.json");
-        let gguf_path = cfg.model_dir.join("model.q8.gguf");
+        let gguf_path = {
+            let preferred = cfg.model_dir.join(STT_GGUF_NAME);
+            if preferred.exists() {
+                preferred
+            } else {
+                cfg.model_dir.join(LEGACY_STT_GGUF_NAME)
+            }
+        };
         let safetensors_path = cfg.model_dir.join("model.safetensors");
         let tokenizer_path = cfg.model_dir.join("tokenizer.json");
 
@@ -59,7 +73,7 @@ impl SttEngine {
             load_gguf_map(&gguf_path)?
         } else {
             return Err(Error::InvalidArgument(format!(
-                "no model.q8.gguf or model.safetensors found in {}",
+                "no {STT_GGUF_NAME}, {LEGACY_STT_GGUF_NAME}, or model.safetensors found in {}",
                 cfg.model_dir.display()
             )));
         };
