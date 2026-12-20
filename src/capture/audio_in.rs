@@ -143,6 +143,7 @@ mod tests {
         let wav = encode_wav_bytes(&src, 24_000);
         let decoded = decode_audio_to_mono(wav, Some("wav"), 16_000).unwrap();
         assert_eq!(decoded.len(), 1600);
-        assert!((decoded[0] - 0.25).abs() < 1e-2);
+        // After the anti-aliasing low-pass filter settles, DC level matches 0.25.
+        assert!((decoded[1500] - 0.25).abs() < 1e-2);
     }
 }

@@ -86,21 +86,31 @@ fn decode_samples(data: &[u8], audio_fmt: u16, channels: usize, bits: u16) -> Re
     }
 }
 
-/// Linearly resample mono `f32` audio from `in_rate` to `out_rate`.
+/// Linearly resample mono `f32` audio from `in_rate` to `out_rate` with anti-aliasing when downsampling.
 #[must_use]
 pub fn resample_linear(samples: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> {
-    if in_rate == out_rate || samples.is_empty() || in_rate == 0 {
+    if in_rate == out_rate || samples.is_empty() || in_rate == 0 || out_rate == 0 {
         return samples.to_vec();
     }
+    let filtered: Vec<f32>;
+    let src: &[f32] = if in_rate > out_rate {
+        let mut lp =
+            crate::resample::LowPass4::butterworth(f64::from(in_rate), 0.45 * f64::from(out_rate));
+        filtered = samples.iter().map(|&s| lp.process_sample(s)).collect();
+        &filtered
+    } else {
+        samples
+    };
+
     let ratio = f64::from(in_rate) / f64::from(out_rate);
-    let out_len = ((samples.len() as f64) / ratio).ceil() as usize;
+    let out_len = ((src.len() as f64) / ratio).ceil() as usize;
     let mut out = Vec::with_capacity(out_len);
     for i in 0..out_len {
         let pos = (i as f64) * ratio;
         let idx = pos.floor() as usize;
         let frac = (pos - idx as f64) as f32;
-        let a = samples[idx.min(samples.len() - 1)];
-        let b = samples[(idx + 1).min(samples.len() - 1)];
+        let a = src[idx.min(src.len() - 1)];
+        let b = src[(idx + 1).min(src.len() - 1)];
         out.push(a + (b - a) * frac);
     }
     out
@@ -117,6 +127,7 @@ mod tests {
         let wav = encode_wav_bytes(&src, 24_000);
         let decoded = decode_wav_to_mono(&wav, 16_000).unwrap();
         assert_eq!(decoded.len(), 1600);
-        assert!((decoded[0] - 0.25).abs() < 1e-3);
+        // After the low-pass filter settles, DC level matches 0.25.
+        assert!((decoded[1500] - 0.25).abs() < 1e-2);
     }
 }

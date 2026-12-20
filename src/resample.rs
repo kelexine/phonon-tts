@@ -9,6 +9,61 @@
 /// (for example 24 kHz speech on a 44.1 kHz output device). This resampler keeps the fractional
 /// read position and the previous sample, so feeding a signal in any chunking yields the same
 /// output as feeding it in one piece.
+/// Two cascaded 2nd-order Butterworth biquad low-pass sections (`-24 dB/oct` rolloff).
+///
+/// Used as an anti-aliasing filter before downsampling so energy above the target Nyquist
+/// frequency does not fold back into the speech band.
+#[derive(Clone, Copy, Debug)]
+pub struct LowPass4 {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z: [(f64, f64); 2],
+}
+
+impl LowPass4 {
+    /// Design a 4th-order Butterworth low-pass filter at `cutoff_hz` for `sample_rate` Hz.
+    #[must_use]
+    pub fn butterworth(sample_rate: f64, cutoff_hz: f64) -> Self {
+        // Bilinear transform pre-warped normalized frequency.
+        let k = (std::f64::consts::PI * cutoff_hz / sample_rate).tan();
+        let k2 = k * k;
+        // Quality factor for 4th-order Butterworth cascade uses sqrt(2) for each section
+        // (exact poles at 22.5 deg and 67.5 deg can be split, using Q = 0.7071 twice keeps
+        // gentle passband droop and clean rolloff for speech).
+        let q = std::f64::consts::FRAC_1_SQRT_2;
+        let norm = 1.0 / (1.0 + k / q + k2);
+        Self {
+            b0: k2 * norm,
+            b1: 2.0 * k2 * norm,
+            b2: k2 * norm,
+            a1: 2.0 * (k2 - 1.0) * norm,
+            a2: (1.0 - k / q + k2) * norm,
+            z: [(0.0, 0.0); 2],
+        }
+    }
+
+    /// Filter a single sample in-place (Direct Form II transposed).
+    #[inline]
+    pub fn process_sample(&mut self, input: f32) -> f32 {
+        let mut x = f64::from(input);
+        for (z1, z2) in &mut self.z {
+            let y = self.b0 * x + *z1;
+            *z1 = self.b1 * x - self.a1 * y + *z2;
+            *z2 = self.b2 * x - self.a2 * y;
+            x = y;
+        }
+        x as f32
+    }
+
+    /// Reset internal filter state.
+    pub fn reset(&mut self) {
+        self.z = [(0.0, 0.0); 2];
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LinearResampler {
     /// Input samples advanced per output sample (`in_rate / out_rate`).
@@ -18,16 +73,27 @@ pub struct LinearResampler {
     pos: f64,
     /// Last sample of the previous chunk.
     prev: f32,
+    /// Optional anti-aliasing low-pass filter active only when downsampling (`in_rate > out_rate`).
+    antialias: Option<LowPass4>,
     passthrough: bool,
 }
 
 impl LinearResampler {
     /// Create a resampler converting `in_rate` Hz to `out_rate` Hz.
     ///
-    /// Equal (or zero) rates produce a pass-through.
+    /// Equal (or zero) rates produce a pass-through. Downsampling applies a
+    /// stateful 4th-order Butterworth low-pass filter at `0.45 * out_rate`.
     #[must_use]
     pub fn new(in_rate: u32, out_rate: u32) -> Self {
         let passthrough = in_rate == out_rate || in_rate == 0 || out_rate == 0;
+        let antialias = if !passthrough && in_rate > out_rate {
+            Some(LowPass4::butterworth(
+                f64::from(in_rate),
+                0.45 * f64::from(out_rate),
+            ))
+        } else {
+            None
+        };
         Self {
             step: if passthrough {
                 1.0
@@ -36,6 +102,7 @@ impl LinearResampler {
             },
             pos: 0.0,
             prev: 0.0,
+            antialias,
             passthrough,
         }
     }
@@ -50,7 +117,15 @@ impl LinearResampler {
             return;
         }
 
-        let len = input.len() as isize;
+        let filtered: Vec<f32>;
+        let src: &[f32] = if let Some(lp) = &mut self.antialias {
+            filtered = input.iter().map(|&s| lp.process_sample(s)).collect();
+            &filtered
+        } else {
+            input
+        };
+
+        let len = src.len() as isize;
         let prev = self.prev;
         loop {
             let base = self.pos.floor();
@@ -59,19 +134,22 @@ impl LinearResampler {
                 break; // the interpolation partner has not arrived yet
             }
             let frac = (self.pos - base) as f32;
-            let a = if i0 < 0 { prev } else { input[i0 as usize] };
-            let b = input[(i0 + 1) as usize];
+            let a = if i0 < 0 { prev } else { src[i0 as usize] };
+            let b = src[(i0 + 1) as usize];
             out.push(a + (b - a) * frac);
             self.pos += self.step;
         }
         self.pos -= len as f64;
-        self.prev = input[input.len() - 1];
+        self.prev = src[src.len() - 1];
     }
 
     /// Forget all carried state (for example after discarding queued audio).
     pub fn reset(&mut self) {
         self.pos = 0.0;
         self.prev = 0.0;
+        if let Some(lp) = &mut self.antialias {
+            lp.reset();
+        }
     }
 }
 
@@ -106,6 +184,24 @@ mod tests {
         let input = vec![0.1, -0.2, 0.3];
         assert_eq!(one_shot(&input, 24_000, 24_000), input);
         assert_eq!(one_shot(&input, 0, 24_000), input);
+    }
+
+    #[test]
+    fn downsampling_attenuates_frequencies_above_nyquist() {
+        let in_rate = 48_000u32;
+        let out_rate = 16_000u32;
+        let len = 4800usize;
+        // 14 kHz tone is well above 8 kHz Nyquist of 16 kHz output.
+        let hf: Vec<f32> = (0..len)
+            .map(|i| (i as f32 * 2.0 * std::f32::consts::PI * 14_000.0 / in_rate as f32).sin())
+            .collect();
+        let out = one_shot(&hf, in_rate, out_rate);
+        let tail = &out[out.len() / 2..];
+        let rms = (tail.iter().map(|&s| s * s).sum::<f32>() / tail.len() as f32).sqrt();
+        assert!(
+            rms < 0.1,
+            "expected strong anti-alias attenuation, got rms={rms}"
+        );
     }
 
     #[test]
