@@ -1,5 +1,5 @@
 // Author: kelexine <https://github.com/kelexine>
-// Date: 2026-12-19
+// Date: 2026-12-20
 // Purpose: Cross-platform cpal 16 kHz mono microphone capture and energy-based utterance segmenter.
 
 use std::collections::VecDeque;
@@ -132,7 +132,34 @@ fn emit_mono<T: Copy>(
     }
 }
 
-/// Simple energy-based utterance segmenter for live microphone streams.
+/// Absolute RMS below which audio is never treated as speech (the quiet-room default).
+const DEFAULT_MIN_THRESHOLD: f32 = 0.015;
+
+/// Speech must exceed the tracked noise floor by this factor to start an utterance (~9.5 dB).
+const START_RATIO: f32 = 3.0;
+
+/// An utterance keeps running while audio stays above this multiple of the noise floor (~6 dB).
+const END_RATIO: f32 = 2.0;
+
+/// Upper bound for adaptive thresholds, so a very loud room cannot make speech undetectable.
+const MAX_ADAPTIVE_THRESHOLD: f32 = 0.25;
+
+/// Length of one noise-floor measurement block.
+const FLOOR_BLOCK_MS: usize = 100;
+
+/// Number of blocks the noise floor looks back over (`30 x 100 ms = 3 s`).
+const FLOOR_WINDOW_BLOCKS: usize = 30;
+
+/// How often the `debug` level meter reports.
+const METER_INTERVAL_MS: usize = 500;
+
+/// Energy-based utterance segmenter for live microphone streams.
+///
+/// Speech start/end thresholds adapt to ambient noise. The noise floor is the minimum chunk RMS
+/// seen over the last three seconds (minimum statistics): speech has gaps between words, steady
+/// noise does not, so the minimum follows the room rather than the talker. In a quiet room the
+/// thresholds stay at the absolute minimum (`0.015` RMS by default), so behavior there is
+/// unchanged. Run with `RUST_LOG=debug` to watch the live level, floor and thresholds.
 pub struct UtteranceSegmenter {
     buffer: Vec<f32>,
     pre_roll: VecDeque<f32>,
@@ -140,10 +167,16 @@ pub struct UtteranceSegmenter {
     in_speech: bool,
     speech_samples: usize,
     silent_samples: usize,
-    rms_threshold: f32,
+    min_threshold: f32,
     hangover_samples: usize,
     min_speech_samples: usize,
     max_utterance_samples: usize,
+    floor_blocks: VecDeque<f32>,
+    block_min: f32,
+    block_filled: usize,
+    block_samples: usize,
+    meter_samples: usize,
+    meter_interval_samples: usize,
 }
 
 impl UtteranceSegmenter {
@@ -159,10 +192,75 @@ impl UtteranceSegmenter {
             in_speech: false,
             speech_samples: 0,
             silent_samples: 0,
-            rms_threshold: 0.015,
+            min_threshold: DEFAULT_MIN_THRESHOLD,
             hangover_samples: (sr * 85) / 100,
             min_speech_samples: sr / 3,
             max_utterance_samples: sr * 20,
+            floor_blocks: VecDeque::with_capacity(FLOOR_WINDOW_BLOCKS + 1),
+            block_min: f32::INFINITY,
+            block_filled: 0,
+            block_samples: ((sr * FLOOR_BLOCK_MS) / 1000).max(1),
+            meter_samples: 0,
+            meter_interval_samples: ((sr * METER_INTERVAL_MS) / 1000).max(1),
+        }
+    }
+
+    /// Override the absolute minimum RMS threshold (default `0.015`).
+    ///
+    /// Raise it for a mic that hisses at a constant level; non-finite or non-positive values are
+    /// ignored.
+    #[must_use]
+    pub fn with_min_threshold(mut self, rms: f32) -> Self {
+        if rms.is_finite() && rms > 0.0 {
+            self.min_threshold = rms;
+        }
+        self
+    }
+
+    /// Current estimate of the ambient noise level (RMS), or `0.0` before any audio arrives.
+    #[must_use]
+    pub fn noise_floor(&self) -> f32 {
+        let tracked = self
+            .floor_blocks
+            .iter()
+            .copied()
+            .fold(self.block_min, f32::min);
+        if tracked.is_finite() { tracked } else { 0.0 }
+    }
+
+    /// `(start, end)` RMS thresholds derived from the current noise floor.
+    fn thresholds(&self) -> (f32, f32) {
+        let floor = self.noise_floor();
+        let ceiling = MAX_ADAPTIVE_THRESHOLD.max(self.min_threshold);
+        let clamp = |ratio: f32| (ratio * floor).max(self.min_threshold).min(ceiling);
+        (clamp(START_RATIO), clamp(END_RATIO))
+    }
+
+    fn track_noise_floor(&mut self, rms: f32, samples: usize) {
+        self.block_min = self.block_min.min(rms);
+        self.block_filled += samples;
+        if self.block_filled >= self.block_samples {
+            self.floor_blocks.push_back(self.block_min);
+            if self.floor_blocks.len() > FLOOR_WINDOW_BLOCKS {
+                self.floor_blocks.pop_front();
+            }
+            self.block_min = f32::INFINITY;
+            self.block_filled = 0;
+        }
+    }
+
+    fn emit_meter(&mut self, rms: f32, start: f32, end: f32, samples: usize) {
+        self.meter_samples += samples;
+        if self.meter_samples >= self.meter_interval_samples {
+            self.meter_samples = 0;
+            tracing::debug!(
+                rms,
+                noise_floor = self.noise_floor(),
+                start_threshold = start,
+                end_threshold = end,
+                in_speech = self.in_speech,
+                "vad level"
+            );
         }
     }
 
@@ -184,7 +282,17 @@ impl UtteranceSegmenter {
             / chunk.len() as f32)
             .sqrt();
 
-        if rms >= self.rms_threshold {
+        self.track_noise_floor(rms, chunk.len());
+        let (start_threshold, end_threshold) = self.thresholds();
+        self.emit_meter(rms, start_threshold, end_threshold, chunk.len());
+        // Hysteresis: harder to start than to continue, so soft syllables do not end an utterance.
+        let threshold = if self.in_speech {
+            end_threshold
+        } else {
+            start_threshold
+        };
+
+        if rms >= threshold {
             if !self.in_speech {
                 self.in_speech = true;
                 self.speech_samples = 0;
@@ -214,6 +322,8 @@ impl UtteranceSegmenter {
     }
 
     /// Drop any partially collected utterance and pre-roll buffer, returning to idle.
+    ///
+    /// The learned noise floor is kept: the room did not change just because playback ended.
     pub fn reset(&mut self) {
         self.buffer.clear();
         self.pre_roll.clear();
@@ -319,5 +429,127 @@ mod tests {
         seg.reset();
         // Without the reset this silence would complete the earlier speech.
         assert!(seg.push(&silence(16_000)).is_none());
+    }
+
+    // ---- adaptive noise floor ------------------------------------------------------------
+
+    /// 10 ms chunks, as a real capture callback would deliver.
+    const CHUNK: usize = 160;
+
+    /// Deterministic uniform noise with the requested RMS (a stand-in for street/generator hum).
+    fn noise(samples: usize, rms: f32, seed: &mut u32) -> Vec<f32> {
+        let amp = rms * 3.0_f32.sqrt(); // uniform in [-amp, amp] has RMS amp / sqrt(3)
+        (0..samples)
+            .map(|_| {
+                *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let unit = (*seed >> 8) as f32 / (1u32 << 24) as f32; // [0, 1)
+                (unit * 2.0 - 1.0) * amp
+            })
+            .collect()
+    }
+
+    /// Speech stand-in: a 200 Hz tone (RMS ~0.21) riding on the room noise.
+    fn speech_over(noise_rms: f32, samples: usize, seed: &mut u32) -> Vec<f32> {
+        noise(samples, noise_rms, seed)
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let t = i as f32 / RATE as f32;
+                n + 0.3 * (2.0 * std::f32::consts::PI * 200.0 * t).sin()
+            })
+            .collect()
+    }
+
+    /// Feed `signal` in 10 ms chunks and collect every utterance emitted.
+    fn feed(seg: &mut UtteranceSegmenter, signal: &[f32]) -> Vec<Vec<f32>> {
+        signal
+            .chunks(CHUNK)
+            .filter_map(|chunk| seg.push(chunk))
+            .collect()
+    }
+
+    #[test]
+    fn steady_room_noise_above_the_fixed_threshold_never_produces_utterances() {
+        // 0.03 RMS is twice the old fixed 0.015 gate: the old segmenter treated it as speech.
+        let mut seg = UtteranceSegmenter::new(RATE);
+        let mut seed = 1;
+        let utterances = feed(&mut seg, &noise(RATE as usize * 8, 0.03, &mut seed));
+        assert!(utterances.is_empty());
+        // After adapting, the room is idle rather than stuck "in speech".
+        assert!(!seg.in_speech);
+        assert!(seg.noise_floor() > 0.02);
+    }
+
+    #[test]
+    fn speech_over_noisy_room_is_segmented_exactly_once() {
+        let mut seg = UtteranceSegmenter::new(RATE);
+        let mut seed = 7;
+        let mut signal = noise(RATE as usize * 2, 0.03, &mut seed);
+        signal.extend(speech_over(0.03, RATE as usize, &mut seed)); // 1 s of speech
+        signal.extend(noise(RATE as usize * 2, 0.03, &mut seed));
+
+        let utterances = feed(&mut seg, &signal);
+        assert_eq!(utterances.len(), 1, "got {} utterances", utterances.len());
+        let len = utterances[0].len();
+        assert!(len >= RATE as usize, "utterance too short: {len}");
+        assert!(len <= RATE as usize * 3, "utterance too long: {len}");
+    }
+
+    #[test]
+    fn fluctuating_noise_with_bursts_recovers_to_idle() {
+        // Generator hum, then a motorbike-like burst, then hum again.
+        let mut seg = UtteranceSegmenter::new(RATE);
+        let mut seed = 99;
+        let mut signal = noise(RATE as usize * 4, 0.04, &mut seed);
+        signal.extend(noise(RATE as usize / 2, 0.4, &mut seed)); // 0.5 s burst
+        signal.extend(noise(RATE as usize * 6, 0.04, &mut seed));
+        let _ = feed(&mut seg, &signal);
+        assert!(!seg.in_speech, "segmenter stuck in speech after the burst");
+    }
+
+    #[test]
+    fn noise_floor_falls_again_when_the_room_goes_quiet() {
+        let mut seg = UtteranceSegmenter::new(RATE);
+        let mut seed = 3;
+        let _ = feed(&mut seg, &noise(RATE as usize * 4, 0.05, &mut seed));
+        assert!(seg.noise_floor() > 0.03);
+        // The window is 3 s, so 4 s of near-silence must age the old noise out completely.
+        let _ = feed(&mut seg, &noise(RATE as usize * 4, 0.001, &mut seed));
+        assert!(seg.noise_floor() < 0.005, "floor {}", seg.noise_floor());
+    }
+
+    #[test]
+    fn quiet_room_keeps_the_original_absolute_threshold() {
+        let mut seg = UtteranceSegmenter::new(RATE);
+        let mut seed = 5;
+        // 0.01 RMS room noise is below 0.015: ignored, exactly as before.
+        assert!(feed(&mut seg, &noise(RATE as usize * 3, 0.01, &mut seed)).is_empty());
+        // The old behavior on speech is preserved too.
+        let utterances = feed(&mut seg, &speech_over(0.01, RATE as usize, &mut seed));
+        assert!(utterances.is_empty()); // still inside the hangover
+        let done = feed(&mut seg, &noise(RATE as usize * 2, 0.01, &mut seed));
+        assert_eq!(done.len(), 1);
+    }
+
+    #[test]
+    fn min_threshold_override_is_respected_and_garbage_is_ignored() {
+        let mut high = UtteranceSegmenter::new(RATE).with_min_threshold(0.5);
+        assert!(high.push(&loud(8_000)).is_none());
+        assert!(high.push(&silence(16_000)).is_none()); // 0.3 RMS never reached 0.5
+
+        for bad in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
+            let seg = UtteranceSegmenter::new(RATE).with_min_threshold(bad);
+            assert!((seg.min_threshold - DEFAULT_MIN_THRESHOLD).abs() < f32::EPSILON);
+        }
+    }
+
+    #[test]
+    fn reset_keeps_the_learned_noise_floor() {
+        let mut seg = UtteranceSegmenter::new(RATE);
+        let mut seed = 11;
+        let _ = feed(&mut seg, &noise(RATE as usize * 2, 0.04, &mut seed));
+        let before = seg.noise_floor();
+        seg.reset();
+        assert!((seg.noise_floor() - before).abs() < f32::EPSILON);
     }
 }

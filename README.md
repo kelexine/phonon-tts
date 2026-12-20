@@ -55,6 +55,8 @@ target/release/phonon-tts transcribe --stt-quant q8 path/to/audio.mp3
 target/release/phonon-tts transcribe --mic --stt-quant q8
 ```
 
+Notes: the mic VAD adapts to ambient noise. It tracks the room's noise floor (the minimum level over the last 3 s) and requires speech to start at about 3x that floor and to stay above about 2x it, never below `--vad-threshold` (default `0.015` RMS), so a quiet room behaves as before. Use `RUST_LOG=debug` to watch the live level, floor and thresholds, and raise `--vad-threshold` for a microphone with constant hiss. An energy VAD cannot tell speech from a loud non-speech burst (a passing motorbike); such bursts may still produce a spurious transcript.
+
 ### Stream from stdin / LLM pipe
 ```sh
 printf "Hello kelexine. This speaks sentence by sentence.\n/voice Harper\nNow in Harper's voice.\n" \

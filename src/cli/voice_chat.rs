@@ -1,5 +1,5 @@
 // Author: kelexine <https://github.com/kelexine>
-// Date: 2026-12-19
+// Date: 2026-12-20
 // Purpose: Full-duplex voice-in -> LLM -> phonon-tts voice-out interactive loop (`voice-chat`).
 
 use std::io::Write;
@@ -59,6 +59,11 @@ pub struct VoiceChatArgs {
     /// Quantization precision for Moonshine linear weights.
     #[arg(long, value_enum, default_value_t = SttQuantMode::Q8)]
     pub stt_quant: SttQuantMode,
+
+    /// Minimum RMS level treated as speech. The threshold also adapts upward to ambient noise on
+    /// its own; raise this for a microphone with constant hiss (`RUST_LOG=debug` shows levels).
+    #[arg(long, default_value_t = 0.015)]
+    pub vad_threshold: f32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -87,7 +92,8 @@ pub fn run(engine_cfg: &EngineConfig, args: &VoiceChatArgs) -> Result<()> {
 
     let player = AudioPlayer::open(tts.sample_rate())?;
     let mic = MicCapture::open(stt.sample_rate())?;
-    let mut segmenter = UtteranceSegmenter::new(stt.sample_rate());
+    let mut segmenter =
+        UtteranceSegmenter::new(stt.sample_rate()).with_min_threshold(args.vad_threshold);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
