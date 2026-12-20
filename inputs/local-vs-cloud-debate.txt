@@ -1,0 +1,20 @@
+/voice Tilly
+Alright everyone, settle down. Today is the big fight: local AI on your own hardware, versus just calling the cloud and getting on with your life. Reuben, start us off.
+/voice Reuben
+Easy. If it runs on my machine, nobody can rate limit it, log my prompts, or yank the API tomorrow. Local wins on principle and ownership.
+/voice Harper
+Oh please, Reuben, principle does not answer complex reasoning at three in the morning. The cloud gives you frontier models with zero fan noise and zero weight downloads.
+/voice Sterling
+Harper has a point. Even when a tiny model runs fast on a phone, sustained inference heats the battery and eats memory. Big servers exist for a reason.
+/voice Brooklyn
+Sure, until your internet drops on the train and your precious cloud assistant turns into a blank screen. Offline reliability is not a luxury, it is basic engineering.
+/voice Toby
+And honestly, tiny quantized models are way better than people admit! Forty megabytes for speech recognition and eleven for synthesis? That is borderline magic!
+/voice Marlowe
+Magic, Toby, right up until it hears ghost of the Uchiha as most of the Uchiha, or reads Gemini like jay mini. Polish matters when real humans are listening.
+/voice Russell
+Wait a second, Marlowe. Cloud voice stacks cost real money every month and add round trip lag to every sentence. For personal tools, a few quirks beat paying rent forever.
+/voice Freya
+You are all arguing extremes when the answer is obvious. Keep speech, privacy, and fast reactions local on the device, and only wake the cloud when a task genuinely needs heavy lifting.
+/voice Tilly
+Well, nobody agreed completely, which probably means Freya is right. Debate closed before Toby tries to quantize the coffee maker.
