@@ -2,6 +2,7 @@
 // Date: 2026-12-19
 // Purpose: Cross-platform cpal 16 kHz mono microphone capture and energy-based utterance segmenter.
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -134,6 +135,8 @@ fn emit_mono<T: Copy>(
 /// Simple energy-based utterance segmenter for live microphone streams.
 pub struct UtteranceSegmenter {
     buffer: Vec<f32>,
+    pre_roll: VecDeque<f32>,
+    pre_roll_samples: usize,
     in_speech: bool,
     silent_samples: usize,
     rms_threshold: f32,
@@ -142,15 +145,18 @@ pub struct UtteranceSegmenter {
 }
 
 impl UtteranceSegmenter {
-    /// Create a segmenter tuned for 16 kHz speech (`~650 ms` silence hangover).
+    /// Create a segmenter tuned for 16 kHz speech (`200 ms` pre-roll, `~850 ms` silence hangover).
     #[must_use]
     pub fn new(sample_rate: u32) -> Self {
+        let pre_roll_samples = (sample_rate as usize * 200) / 1000;
         Self {
             buffer: Vec::new(),
+            pre_roll: VecDeque::with_capacity(pre_roll_samples),
+            pre_roll_samples,
             in_speech: false,
             silent_samples: 0,
             rms_threshold: 0.015,
-            hangover_samples: (sample_rate as usize * 65) / 100,
+            hangover_samples: (sample_rate as usize * 85) / 100,
             min_utterance_samples: sample_rate as usize / 3,
         }
     }
@@ -163,7 +169,10 @@ impl UtteranceSegmenter {
         let rms = (chunk.iter().map(|&s| s * s).sum::<f32>() / chunk.len() as f32).sqrt();
 
         if rms >= self.rms_threshold {
-            self.in_speech = true;
+            if !self.in_speech {
+                self.in_speech = true;
+                self.buffer.extend(self.pre_roll.drain(..));
+            }
             self.silent_samples = 0;
             self.buffer.extend_from_slice(chunk);
             return None;
@@ -180,15 +189,29 @@ impl UtteranceSegmenter {
                 }
                 self.buffer.clear();
             }
+        } else {
+            self.push_pre_roll(chunk);
         }
         None
     }
 
-    /// Drop any partially collected utterance and return to the idle state.
+    /// Drop any partially collected utterance and pre-roll buffer, returning to idle.
     pub fn reset(&mut self) {
         self.buffer.clear();
+        self.pre_roll.clear();
         self.in_speech = false;
         self.silent_samples = 0;
+    }
+
+    fn push_pre_roll(&mut self, chunk: &[f32]) {
+        if self.pre_roll_samples == 0 {
+            return;
+        }
+        self.pre_roll.extend(chunk.iter().copied());
+        if self.pre_roll.len() > self.pre_roll_samples {
+            let excess = self.pre_roll.len() - self.pre_roll_samples;
+            self.pre_roll.drain(..excess);
+        }
     }
 }
 
@@ -211,8 +234,19 @@ mod tests {
         let mut seg = UtteranceSegmenter::new(RATE);
         assert!(seg.push(&loud(8_000)).is_none());
         assert!(seg.push(&silence(4_000)).is_none());
-        let utterance = seg.push(&silence(8_000)).expect("hangover elapsed");
+        let utterance = seg.push(&silence(12_000)).expect("hangover elapsed");
         assert!(utterance.len() >= 8_000);
+    }
+
+    #[test]
+    fn pre_roll_prepends_leading_audio_before_onset() {
+        let mut seg = UtteranceSegmenter::new(RATE);
+        let pre = vec![0.005_f32; 4_000]; // 250 ms quiet onset (> 200 ms cap)
+        assert!(seg.push(&pre).is_none());
+        assert!(seg.push(&loud(6_000)).is_none());
+        let utterance = seg.push(&silence(14_000)).expect("hangover elapsed");
+        assert_eq!(utterance.len(), 3_200 + 6_000 + 14_000);
+        assert!((utterance[0] - 0.005).abs() < 1e-6);
     }
 
     #[test]
