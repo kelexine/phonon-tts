@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use xn::nn::Linear;
 use xn::quantized::{GgmlDType, QTensor, gguf_file};
@@ -317,23 +317,27 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Choose worker thread count for wide matvecs (`PHONON_THREADS` overrides; capped at 4 on mobile).
+/// Cached once per process so hot `matvec_f32` calls never pay syscall/env-lookup overhead.
 fn resolve_matvec_threads() -> usize {
-    if let Some(n) = std::env::var("PHONON_THREADS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| n >= 1)
-    {
-        return n.min(16);
-    }
-    let avail = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(4);
-    let max_default = if cfg!(any(target_os = "android", target_os = "ios")) {
-        4
-    } else {
-        8
-    };
-    avail.min(max_default)
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        if let Some(n) = std::env::var("PHONON_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+        {
+            return n.min(16);
+        }
+        let avail = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4);
+        let max_default = if cfg!(any(target_os = "android", target_os = "ios")) {
+            4
+        } else {
+            8
+        };
+        avail.min(max_default)
+    })
 }
 
 fn matvec_f32(
@@ -344,20 +348,22 @@ fn matvec_f32(
     n: usize,
     out: &mut [f32],
 ) {
-    let threads = resolve_matvec_threads();
-    if n >= MATVEC_PARALLEL_THRESHOLD && threads > 1 {
-        let chunk_rows = n.div_ceil(threads);
-        std::thread::scope(|s| {
-            for (chunk_idx, out_chunk) in out.chunks_mut(chunk_rows).enumerate() {
-                let row_start = chunk_idx * chunk_rows;
-                let w_slice = &weight[row_start * k..(row_start + out_chunk.len()) * k];
-                let b_slice = bias.map(|b| &b[row_start..row_start + out_chunk.len()]);
-                s.spawn(move || matvec_rows(w_slice, x, b_slice, k, out_chunk));
-            }
-        });
-    } else {
-        matvec_rows(weight, x, bias, k, out);
+    if n >= MATVEC_PARALLEL_THRESHOLD {
+        let threads = resolve_matvec_threads();
+        if threads > 1 {
+            let chunk_rows = n.div_ceil(threads);
+            std::thread::scope(|s| {
+                for (chunk_idx, out_chunk) in out.chunks_mut(chunk_rows).enumerate() {
+                    let row_start = chunk_idx * chunk_rows;
+                    let w_slice = &weight[row_start * k..(row_start + out_chunk.len()) * k];
+                    let b_slice = bias.map(|b| &b[row_start..row_start + out_chunk.len()]);
+                    s.spawn(move || matvec_rows(w_slice, x, b_slice, k, out_chunk));
+                }
+            });
+            return;
+        }
     }
+    matvec_rows(weight, x, bias, k, out);
 }
 
 #[inline]
