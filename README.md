@@ -6,7 +6,7 @@
 `phonon-tts` combines `ptts` (`0.9.0`) for `gradium/phonon-4.5m-en-9voices` text-to-speech with a custom pure-Rust `xn`-based runtime for `moonshine-ai/moonshine-streaming-tiny` speech-to-text. It supports pre-quantized `Q8_0` GGUF weights, multi-format audio decoding (`symphonia`), live `cpal` audio I/O, OpenAI-compatible HTTP/WebSocket endpoints, and an interactive voice-in -> LLM -> voice-out loop.
 
 ## Features
-- **TTS Engine (`src/engine/`)**: Wraps `ptts::Synth` with built-in voice aliases, fast voice/text validation, streaming `TextChunker`, and in-memory PCM/WAV encoders.
+- **TTS Engine (`src/engine/`)**: Wraps `ptts::Synth` with built-in voice aliases, fast voice/text validation, a streaming-safe `TextChunker` (lookahead sentence boundaries that survive any LLM tokenization, abbreviation/number/URL-safe splits, markdown/emoji/code-fence/`<think>` stripping, hard length cap), and in-memory PCM/WAV encoders.
 - **Custom STT Engine (`src/stt/`)**: Pure-Rust Moonshine Streaming Tiny (CMVN/asinh/causal Conv1d frontend, 6-layer sliding-window encoder, 6-layer partial-RoPE cross-attention decoder) with AVX2/FMA `dot_f32`, zero-alloc `M=1` matvec, 20s quiet-valley chunking, n-gram repetition guard, and direct `Q8_0` GGUF loading.
 - **Quantization (`quantize-stt`)**: Converts upstream `model.safetensors` (`169 MB`) into [`kelexine/moonshine-streaming-tiny-q8`](https://huggingface.co/kelexine/moonshine-streaming-tiny-q8) (`model.q8.gguf`, `83.61 MB`, `97/161` tensors in `Q8_0`).
 - **Model Downloader (`download`)**: Pure-Rust Hugging Face downloader supporting `HF_TOKEN` / `~/.cache/huggingface/token` with clear gated-access errors for `gradium/phonon-4.5m-en-9voices`.
@@ -69,6 +69,8 @@ target/release/phonon-tts voice-chat \
   --voice Harper
 ```
 
+Notes: `--max-history N` (default `24`, `0` = unlimited) bounds the context sent to the LLM while always keeping the system prompt. Microphone audio captured while the assistant speaks is discarded after playback (plus a short tail guard), so the assistant never answers its own voice. The loop is half-duplex: it does not listen for interruptions while speaking.
+
 ### Start OpenAI + WebSocket server
 ```sh
 target/release/phonon-tts serve --host 127.0.0.1 --port 8080
@@ -87,6 +89,8 @@ curl -s -F "file=@speech.wav" http://127.0.0.1:8080/v1/audio/transcriptions
 - `src/engine/`: `ptts::Synth` wrapper, voice validation/aliases, `TextChunker`, PCM/WAV encoders.
 - `src/stt/`: Custom pure-Rust Moonshine Streaming Tiny runtime + `Q8_0` GGUF writer/loader.
 - `src/download.rs`: Hugging Face model downloader with gated-access diagnostics.
+- `src/llm/`: pure, I/O-free SSE line buffering and OpenAI-compatible delta parsing used by `voice-chat`.
+- `src/resample.rs`: stateful streaming linear resampler shared by playback and mic capture.
 - `src/playback/`: `cpal` 24 kHz live audio output sink (`playback` feature).
 - `src/capture/`: `symphonia` multi-format decoder (`stt` feature) + `cpal` 16 kHz mic capture (`playback` feature).
 - `src/server/`: `axum` OpenAI HTTP + `/ws/tts` + `/ws/stt` WebSocket server (`server` feature).
