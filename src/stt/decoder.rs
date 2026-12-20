@@ -85,7 +85,8 @@ impl DecoderLayer {
         let p = format!("model.decoder.layers.{idx}");
         let d = cfg.hidden_size;
         let inter = cfg.intermediate_size;
-        let rotary_dim = (cfg.head_dim as f32 * cfg.rope_parameters.partial_rotary_factor) as usize;
+        let rotary_dim =
+            compute_rotary_dim(cfg.head_dim, cfg.rope_parameters.partial_rotary_factor)?;
         Ok(Self {
             hidden_size: d,
             intermediate_size: inter,
@@ -347,7 +348,8 @@ impl MoonshineDecoder {
         quant: SttQuantMode,
     ) -> Result<Self> {
         let d = cfg.hidden_size;
-        let rotary_dim = (cfg.head_dim as f32 * cfg.rope_parameters.partial_rotary_factor) as usize;
+        let rotary_dim =
+            compute_rotary_dim(cfg.head_dim, cfg.rope_parameters.partial_rotary_factor)?;
         let inv_freq: Vec<f32> = (0..rotary_dim / 2)
             .map(|i| {
                 1.0 / cfg
@@ -420,6 +422,7 @@ impl MoonshineDecoder {
         let mut tokens = Vec::new();
         let mut current_tok = self.bos_token_id;
 
+        let mut stopped_early = false;
         for pos in 0..max_tokens.max(1) {
             let emb_off = current_tok as usize * self.hidden_size;
             h.copy_from_slice(&self.embed_tokens[emb_off..emb_off + self.hidden_size]);
@@ -439,29 +442,61 @@ impl MoonshineDecoder {
             );
             self.proj_out
                 .forward_1d(&scratch.normed, &mut scratch.logits)?;
-            let next_tok = argmax_u32(&scratch.logits);
+            let Some(next_tok) = argmax_u32(&scratch.logits) else {
+                tracing::warn!(pos, "non-finite logits encountered; stopping decode");
+                stopped_early = true;
+                break;
+            };
             if next_tok == self.eos_token_id {
+                stopped_early = true;
                 break;
             }
             tokens.push(next_tok);
-            if let Some(trim_to) = find_repeating_ngram_trim(&tokens, 12, 3) {
+            if let Some(trim_to) = find_repeating_ngram_trim(&tokens, 12, 3, 5) {
                 tokens.truncate(trim_to);
+                stopped_early = true;
                 break;
             }
             current_tok = next_tok;
+        }
+        if !stopped_early && !tokens.is_empty() {
+            tracing::warn!(max_tokens, "decoder hit max_tokens cap before EOS");
         }
 
         Ok(tokens)
     }
 }
 
+fn compute_rotary_dim(head_dim: usize, partial_rotary_factor: f32) -> Result<usize> {
+    let dim = ((head_dim as f64) * f64::from(partial_rotary_factor)).round() as usize;
+    if dim == 0 || !dim.is_multiple_of(2) || dim > head_dim {
+        return Err(crate::error::Error::InvalidArgument(format!(
+            "invalid rotary_dim {dim} for head_dim={head_dim}, partial_rotary_factor={partial_rotary_factor}"
+        )));
+    }
+    Ok(dim)
+}
+
 /// If the tail of `tokens` repeats the same `n`-token phrase (`1 <= n <= max_n`)
-/// at least `min_repeats` times consecutively, return the truncated length keeping one copy.
-fn find_repeating_ngram_trim(tokens: &[u32], max_n: usize, min_repeats: usize) -> Option<usize> {
+/// consecutively (`min_unigram_repeats` for `n == 1`, `min_ngram_repeats` for `n >= 2`),
+/// return the truncated length keeping one copy.
+fn find_repeating_ngram_trim(
+    tokens: &[u32],
+    max_n: usize,
+    min_ngram_repeats: usize,
+    min_unigram_repeats: usize,
+) -> Option<usize> {
     let len = tokens.len();
-    let limit = max_n.min(len / min_repeats);
-    for n in 1..=limit {
+    for n in 1..=max_n {
+        let min_repeats = if n == 1 {
+            min_unigram_repeats
+        } else {
+            min_ngram_repeats
+        };
         let total = n * min_repeats;
+        if total > len {
+            continue;
+        }
         let base = &tokens[len - n..len];
         let mut matched = true;
         for r in 2..=min_repeats {
@@ -478,16 +513,16 @@ fn find_repeating_ngram_trim(tokens: &[u32], max_n: usize, min_repeats: usize) -
     None
 }
 
-fn argmax_u32(logits: &[f32]) -> u32 {
-    let mut best_idx = 0usize;
+fn argmax_u32(logits: &[f32]) -> Option<u32> {
+    let mut best_idx: Option<usize> = None;
     let mut best_val = f32::NEG_INFINITY;
     for (idx, &val) in logits.iter().enumerate() {
-        if val > best_val {
+        if val.is_finite() && val > best_val {
             best_val = val;
-            best_idx = idx;
+            best_idx = Some(idx);
         }
     }
-    best_idx as u32
+    best_idx.map(|i| i as u32)
 }
 
 #[cfg(test)]
@@ -510,11 +545,52 @@ mod tests {
     #[test]
     fn repeating_ngram_guard_trims_phrase_loops() {
         let tokens = vec![10, 20, 30, 40, 20, 30, 40, 20, 30, 40];
-        let trim_to = find_repeating_ngram_trim(&tokens, 12, 3);
+        let trim_to = find_repeating_ngram_trim(&tokens, 12, 3, 5);
         assert_eq!(trim_to, Some(4));
         assert_eq!(&tokens[..trim_to.unwrap()], &[10, 20, 30, 40]);
 
         let normal = vec![10, 20, 30, 40, 20, 30];
-        assert_eq!(find_repeating_ngram_trim(&normal, 12, 3), None);
+        assert_eq!(find_repeating_ngram_trim(&normal, 12, 3, 5), None);
+
+        // "no no no" (3 repeats of 1 token) is preserved; 5 consecutive repeats trigger trim.
+        assert_eq!(find_repeating_ngram_trim(&[7, 7, 7], 12, 3, 5), None);
+        assert_eq!(
+            find_repeating_ngram_trim(&[7, 7, 7, 7, 7], 12, 3, 5),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn argmax_ignores_nan_and_handles_all_non_finite() {
+        assert_eq!(argmax_u32(&[f32::NAN, 1.0, 3.0, f32::INFINITY]), Some(2));
+        assert_eq!(argmax_u32(&[f32::NAN, f32::NEG_INFINITY]), None);
+    }
+
+    #[test]
+    fn rope_preserves_dot_product_under_relative_position_shift() {
+        let inv_freq: Vec<f32> = (0..16)
+            .map(|i| 1.0 / 10000.0_f32.powf((2 * i) as f32 / 32.0))
+            .collect();
+        let q_base: Vec<f32> = (0..40).map(|i| (i as f32 * 0.13).sin()).collect();
+        let k_base: Vec<f32> = (0..40).map(|i| (i as f32 * 0.29).cos()).collect();
+
+        let apply_at = |base: &[f32], pos: usize| -> Vec<f32> {
+            let mut v = base.to_vec();
+            let mut cs = vec![(0.0, 0.0); 16];
+            fill_rope_cos_sin(&inv_freq, pos, &mut cs);
+            apply_rotary_cached(&mut v, 1, 40, 32, &cs);
+            v
+        };
+
+        let q1 = apply_at(&q_base, 10);
+        let k1 = apply_at(&k_base, 4);
+        let q2 = apply_at(&q_base, 25);
+        let k2 = apply_at(&k_base, 19);
+        let d1: f32 = q1.iter().zip(&k1).map(|(a, b)| a * b).sum();
+        let d2: f32 = q2.iter().zip(&k2).map(|(a, b)| a * b).sum();
+        assert!(
+            (d1 - d2).abs() < 1e-4,
+            "RoPE shift changed dot product: {d1} vs {d2}"
+        );
     }
 }
