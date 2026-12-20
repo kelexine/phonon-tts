@@ -157,7 +157,13 @@ fn split_audio_chunks(samples: &[f32], sample_rate: u32) -> Vec<&[f32]> {
     chunks
 }
 
-fn find_quietest_point(samples: &[f32], lo: usize, hi: usize, win: usize) -> Option<usize> {
+/// Pick the quietest 50 ms frame within `[lo, hi]` as a split index into `samples`.
+pub(crate) fn find_quietest_point(
+    samples: &[f32],
+    lo: usize,
+    hi: usize,
+    win: usize,
+) -> Option<usize> {
     if lo >= hi {
         return None;
     }
@@ -174,6 +180,17 @@ fn find_quietest_point(samples: &[f32], lo: usize, hi: usize, win: usize) -> Opt
         pos += win;
     }
     Some(best_pos)
+}
+
+/// Find a quiet split point near the end of a full streaming segment (`[len - 2s, len]`).
+pub(crate) fn find_segment_split(samples: &[f32], sample_rate: u32) -> usize {
+    let sr = sample_rate as usize;
+    let win = (sr * SPLIT_RMS_WINDOW_MS / 1000).max(1);
+    let len = samples.len();
+    let search_window = sr * SPLIT_SEARCH_HALF_SECS;
+    let lo = len.saturating_sub(search_window).max(win);
+    let hi = len.saturating_sub(win);
+    find_quietest_point(samples, lo, hi, win).unwrap_or(len)
 }
 
 #[cfg(test)]
