@@ -4,10 +4,13 @@
 
 /// `(exact_token, spoken_replacement)` entries matched strictly on word boundaries.
 const TECH_PRONUNCIATIONS: &[(&str, &str)] = &[
-    // CamelCase brand/project names
+    // CamelCase / common-case brand and project names
     ("OpenAI", "Open A I"),
+    ("OPENAI", "Open A I"),
+    ("Openai", "Open A I"),
     ("Gemini", "gem in eye"),
     ("GitHub", "Git Hub"),
+    ("Github", "Git Hub"),
     ("HuggingFace", "Hugging Face"),
     ("FastAPI", "Fast A P I"),
     ("GraphQL", "Graph Q L"),
@@ -20,6 +23,7 @@ const TECH_PRONUNCIATIONS: &[(&str, &str)] = &[
     ("ASR", "A S R"),
     ("LLM", "L L M"),
     ("LLMs", "L L Ms"),
+    // Commas force distinct letter pronunciation; Phonon merges space-separated "A P I" into "AP-I".
     ("API", "A, P, I"),
     ("APIs", "A, P, Is"),
     ("CLI", "C L I"),
@@ -31,6 +35,7 @@ const TECH_PRONUNCIATIONS: &[(&str, &str)] = &[
     ("GPU", "G P U"),
     ("GPUs", "G P Us"),
     ("GGUF", "G G U F"),
+    ("GGUFs", "G G U Fs"),
     ("SSE", "S S E"),
     ("VAD", "V A D"),
     ("NEON", "Neon"),
@@ -38,9 +43,13 @@ const TECH_PRONUNCIATIONS: &[(&str, &str)] = &[
     ("FMA", "F M A"),
     ("LTO", "L T O"),
     ("NDK", "N D K"),
+    ("NDKs", "N D Ks"),
     ("SDK", "S D K"),
+    ("SDKs", "S D Ks"),
     ("WAV", "wave"),
+    ("WAVs", "waves"),
     ("MP3", "M P 3"),
+    ("MP3s", "M P 3s"),
     ("FLAC", "flack"),
     ("M4A", "M 4 A"),
     ("Q8_0", "Q 8 0"),
@@ -101,9 +110,30 @@ mod tests {
     }
 
     #[test]
-    fn leaves_substrings_and_regular_words_alone() {
-        let input = "A rapid click on the capital button uses WAV and MP3.";
-        let expected = "A rapid click on the capital button uses wave and M P 3.";
+    fn rewrites_plurals_and_respects_case_and_punctuation() {
+        let input = "LLMs, GPUs, SDKs, NDKs, GGUFs, WAVs, MP3s, and APIs! Not api or tts.";
+        let expected = "L L Ms, G P Us, S D Ks, N D Ks, G G U Fs, waves, M P 3s, and A, P, Is! Not api or tts.";
         assert_eq!(rewrite_for_speech(input), expected);
+    }
+
+    #[test]
+    fn handles_possessives_adjacent_punctuation_and_empty_input() {
+        assert_eq!(rewrite_for_speech(""), "");
+        assert_eq!(
+            rewrite_for_speech("OpenAI's API-first TTS—and more."),
+            "Open A I's A, P, I-first T T S—and more."
+        );
+        assert_eq!(
+            rewrite_for_speech("Github and OPENAI"),
+            "Git Hub and Open A I"
+        );
+    }
+
+    #[test]
+    fn pronunciation_table_has_no_duplicate_keys() {
+        let mut seen = std::collections::HashSet::new();
+        for &(key, _) in TECH_PRONUNCIATIONS {
+            assert!(seen.insert(key), "duplicate pronunciation key: {key}");
+        }
     }
 }
