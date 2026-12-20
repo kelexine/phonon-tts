@@ -32,7 +32,7 @@ pub const TTS_FILES: &[&str] = &[
 pub const STT_Q8_FILES: &[&str] = &[
     "config.json",
     "generation_config.json",
-    "model.q8.gguf",
+    "moonshine-streaming-tiny-Q8_0.gguf",
     "preprocessor_config.json",
     "processor_config.json",
     "special_tokens_map.json",
