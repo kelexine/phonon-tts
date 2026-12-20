@@ -10,6 +10,7 @@ use ptts::synth::{SpeechOptions, SpeechStream, Synth};
 use crate::config::{
     BUILTIN_VOICES, EngineConfig, builtin_voice_names, is_builtin_voice, resolve_voice_name,
 };
+use crate::engine::pronounce::rewrite_for_speech;
 use crate::error::{Error, Result};
 
 /// Parameters for a single text-to-speech synthesis request.
@@ -113,16 +114,16 @@ impl TtsEngine {
     /// Synthesize the full utterance into mono `f32` PCM samples in `[-1.0, 1.0]`.
     pub fn synthesize(&self, req: &SynthesisRequest) -> Result<Vec<f32>> {
         validate_text(&req.text)?;
-        let pcm = self.synth.say_with(&req.text, &req.to_speech_options())?;
+        let text = rewrite_for_speech(&req.text);
+        let pcm = self.synth.say_with(&text, &req.to_speech_options())?;
         Ok(pcm)
     }
 
     /// Stream mono `f32` PCM chunks as they are generated.
     pub fn stream(&self, req: &SynthesisRequest) -> Result<SpeechStream> {
         validate_text(&req.text)?;
-        let stream = self
-            .synth
-            .stream_with(&req.text, &req.to_speech_options())?;
+        let text = rewrite_for_speech(&req.text);
+        let stream = self.synth.stream_with(&text, &req.to_speech_options())?;
         Ok(stream)
     }
 }
