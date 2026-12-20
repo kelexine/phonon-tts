@@ -10,7 +10,11 @@ pub mod ws;
 use std::net::SocketAddr;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
+
+/// Maximum HTTP upload size accepted by `/v1/audio/transcriptions` (`64 MiB`).
+const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 use crate::engine::TtsEngine;
 use crate::error::{Error, Result};
@@ -63,7 +67,7 @@ pub fn router(engine: TtsEngine, #[cfg(feature = "stt")] stt: Option<SttEngine>)
     let app = app
         .route(
             "/v1/audio/transcriptions",
-            post(transcribe::create_transcription),
+            post(transcribe::create_transcription).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
         )
         .route("/ws/stt", get(transcribe::ws_stt));
 
