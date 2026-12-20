@@ -246,7 +246,58 @@ impl LinearLayer {
     }
 }
 
-/// 8-lane parallel-accumulator dot product (auto-vectorizes to AVX2 `vfmadd231ps`).
+/// Explicit ARM NEON 4-accumulator FMA dot product on all `aarch64` CPUs (Android, iOS, ARM Linux).
+#[cfg(target_arch = "aarch64")]
+#[inline]
+#[must_use]
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::aarch64::{vaddq_f32, vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32};
+
+    let n = a.len().min(b.len());
+    let mut i = 0usize;
+    // SAFETY: `aarch64` always guarantees NEON (`asimd`). Loop bounds ensure
+    // every load reads 16 valid elements within both `a` and `b`.
+    let mut sum = unsafe {
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let mut acc2 = vdupq_n_f32(0.0);
+        let mut acc3 = vdupq_n_f32(0.0);
+        while i + 16 <= n {
+            acc0 = vfmaq_f32(
+                acc0,
+                vld1q_f32(a.as_ptr().add(i)),
+                vld1q_f32(b.as_ptr().add(i)),
+            );
+            acc1 = vfmaq_f32(
+                acc1,
+                vld1q_f32(a.as_ptr().add(i + 4)),
+                vld1q_f32(b.as_ptr().add(i + 4)),
+            );
+            acc2 = vfmaq_f32(
+                acc2,
+                vld1q_f32(a.as_ptr().add(i + 8)),
+                vld1q_f32(b.as_ptr().add(i + 8)),
+            );
+            acc3 = vfmaq_f32(
+                acc3,
+                vld1q_f32(a.as_ptr().add(i + 12)),
+                vld1q_f32(b.as_ptr().add(i + 12)),
+            );
+            i += 16;
+        }
+        let s01 = vaddq_f32(acc0, acc1);
+        let s23 = vaddq_f32(acc2, acc3);
+        vaddvq_f32(vaddq_f32(s01, s23))
+    };
+    while i < n {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+
+/// 8-lane parallel-accumulator dot product (auto-vectorizes to AVX2 `vfmadd231ps` on x86_64).
+#[cfg(not(target_arch = "aarch64"))]
 #[inline]
 #[must_use]
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
@@ -265,6 +316,26 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+/// Choose worker thread count for wide matvecs (`PHONON_THREADS` overrides; capped at 4 on mobile).
+fn resolve_matvec_threads() -> usize {
+    if let Some(n) = std::env::var("PHONON_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+    {
+        return n.min(16);
+    }
+    let avail = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4);
+    let max_default = if cfg!(any(target_os = "android", target_os = "ios")) {
+        4
+    } else {
+        8
+    };
+    avail.min(max_default)
+}
+
 fn matvec_f32(
     weight: &[f32],
     x: &[f32],
@@ -273,11 +344,8 @@ fn matvec_f32(
     n: usize,
     out: &mut [f32],
 ) {
-    if n >= MATVEC_PARALLEL_THRESHOLD {
-        let threads = std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(4)
-            .min(8);
+    let threads = resolve_matvec_threads();
+    if n >= MATVEC_PARALLEL_THRESHOLD && threads > 1 {
         let chunk_rows = n.div_ceil(threads);
         std::thread::scope(|s| {
             for (chunk_idx, out_chunk) in out.chunks_mut(chunk_rows).enumerate() {

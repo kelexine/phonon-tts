@@ -2,11 +2,15 @@
 // Date: 2026-12-19
 // Purpose: Streaming stdin/LLM pipe subcommand (`pipe`) for speaking text on the fly.
 
+#[cfg(feature = "playback")]
 use std::io::{self, BufRead};
 
-use anyhow::{Context, Result};
+#[cfg(feature = "playback")]
+use anyhow::Context;
+use anyhow::Result;
 use clap::Args;
-use phonon_tts::config::{EngineConfig, resolve_voice_name};
+use phonon_tts::config::EngineConfig;
+#[cfg(feature = "playback")]
 use phonon_tts::engine::{SynthesisRequest, TextChunker, TtsEngine, has_speakable_content};
 
 /// Arguments for `phonon-tts pipe`.
@@ -92,11 +96,12 @@ fn speak_phrase(
     Ok(())
 }
 
+#[cfg(any(feature = "playback", test))]
 fn parse_voice_command(line: &str) -> Option<String> {
     let trimmed = line.trim();
     trimmed
         .strip_prefix("/voice ")
-        .map(resolve_voice_name)
+        .map(phonon_tts::config::resolve_voice_name)
         .filter(|v| !v.is_empty())
 }
 
