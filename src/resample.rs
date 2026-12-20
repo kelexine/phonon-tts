@@ -2,38 +2,29 @@
 // Date: 2026-12-19
 // Purpose: Stateful linear resampler so streamed audio chunks join without phase glitches.
 
-/// Linear-interpolation resampler that carries its phase across calls.
-///
-/// Resampling every chunk independently restarts the interpolation phase and repeats the last
-/// sample at each chunk edge, which drifts and clicks whenever the rate ratio is not an integer
-/// (for example 24 kHz speech on a 44.1 kHz output device). This resampler keeps the fractional
-/// read position and the previous sample, so feeding a signal in any chunking yields the same
-/// output as feeding it in one piece.
 /// Two cascaded 2nd-order Butterworth biquad low-pass sections (`-24 dB/oct` rolloff).
 ///
 /// Used as an anti-aliasing filter before downsampling so energy above the target Nyquist
 /// frequency does not fold back into the speech band.
 #[derive(Clone, Copy, Debug)]
 pub struct LowPass4 {
+    sections: [BiquadSection; 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BiquadSection {
     b0: f64,
     b1: f64,
     b2: f64,
     a1: f64,
     a2: f64,
-    z: [(f64, f64); 2],
+    z1: f64,
+    z2: f64,
 }
 
-impl LowPass4 {
-    /// Design a 4th-order Butterworth low-pass filter at `cutoff_hz` for `sample_rate` Hz.
-    #[must_use]
-    pub fn butterworth(sample_rate: f64, cutoff_hz: f64) -> Self {
-        // Bilinear transform pre-warped normalized frequency.
-        let k = (std::f64::consts::PI * cutoff_hz / sample_rate).tan();
+impl BiquadSection {
+    fn lowpass(k: f64, q: f64) -> Self {
         let k2 = k * k;
-        // Quality factor for 4th-order Butterworth cascade uses sqrt(2) for each section
-        // (exact poles at 22.5 deg and 67.5 deg can be split, using Q = 0.7071 twice keeps
-        // gentle passband droop and clean rolloff for speech).
-        let q = std::f64::consts::FRAC_1_SQRT_2;
         let norm = 1.0 / (1.0 + k / q + k2);
         Self {
             b0: k2 * norm,
@@ -41,29 +32,60 @@ impl LowPass4 {
             b2: k2 * norm,
             a1: 2.0 * (k2 - 1.0) * norm,
             a2: (1.0 - k / q + k2) * norm,
-            z: [(0.0, 0.0); 2],
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    #[inline]
+    fn process_sample(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+}
+
+impl LowPass4 {
+    /// Design a true 4th-order Butterworth low-pass filter at `cutoff_hz` for `sample_rate` Hz.
+    #[must_use]
+    pub fn butterworth(sample_rate: f64, cutoff_hz: f64) -> Self {
+        // Bilinear transform pre-warped normalized frequency.
+        let k = (std::f64::consts::PI * cutoff_hz / sample_rate).tan();
+        // Exact 4th-order Butterworth pole Qs: 1 / (2 * cos(pi/8)) and 1 / (2 * cos(3*pi/8)).
+        const Q1: f64 = 0.541_196_100_146_197;
+        const Q2: f64 = 1.306_562_964_876_376_5;
+        Self {
+            sections: [BiquadSection::lowpass(k, Q1), BiquadSection::lowpass(k, Q2)],
         }
     }
 
     /// Filter a single sample in-place (Direct Form II transposed).
     #[inline]
     pub fn process_sample(&mut self, input: f32) -> f32 {
-        let mut x = f64::from(input);
-        for (z1, z2) in &mut self.z {
-            let y = self.b0 * x + *z1;
-            *z1 = self.b1 * x - self.a1 * y + *z2;
-            *z2 = self.b2 * x - self.a2 * y;
-            x = y;
-        }
-        x as f32
+        let x = self.sections[0].process_sample(f64::from(input));
+        self.sections[1].process_sample(x) as f32
     }
 
     /// Reset internal filter state.
     pub fn reset(&mut self) {
-        self.z = [(0.0, 0.0); 2];
+        self.sections[0].reset();
+        self.sections[1].reset();
     }
 }
 
+/// Linear-interpolation resampler that carries its phase across calls.
+///
+/// Resampling every chunk independently restarts the interpolation phase and repeats the last
+/// sample at each chunk edge, which drifts and clicks whenever the rate ratio is not an integer
+/// (for example 24 kHz speech on a 44.1 kHz output device). This resampler keeps the fractional
+/// read position and the previous sample, so feeding a signal in any chunking yields the same
+/// output as feeding it in one piece.
 #[derive(Clone, Debug)]
 pub struct LinearResampler {
     /// Input samples advanced per output sample (`in_rate / out_rate`).
