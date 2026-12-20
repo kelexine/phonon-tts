@@ -6,11 +6,11 @@
 `phonon-tts` combines `ptts` (`0.9.0`) for `gradium/phonon-4.5m-en-9voices` text-to-speech with a custom pure-Rust `xn`-based runtime for `moonshine-ai/moonshine-streaming-tiny` speech-to-text. It supports pre-quantized `Q8_0` GGUF weights, multi-format audio decoding (`symphonia`), live `cpal` audio I/O, OpenAI-compatible HTTP/WebSocket endpoints, and an interactive voice-in -> LLM -> voice-out loop.
 
 ## Features
-- **TTS Engine (`src/engine/`)**: Wraps `ptts::Synth` with built-in voice aliases, fast voice/text validation, a streaming-safe `TextChunker` (lookahead sentence boundaries that survive any LLM tokenization, abbreviation/number/URL-safe splits, markdown/emoji/code-fence/`<think>` stripping, hard length cap), and in-memory PCM/WAV encoders.
-- **Custom STT Engine (`src/stt/`)**: Pure-Rust Moonshine Streaming Tiny (CMVN/asinh/causal Conv1d frontend, 6-layer sliding-window encoder, 6-layer partial-RoPE cross-attention decoder) with AVX2/FMA `dot_f32`, zero-alloc `M=1` matvec, 20s quiet-valley chunking, n-gram repetition guard, and direct `Q8_0` GGUF loading.
+- **TTS Engine (`src/engine/`)**: Wraps `ptts::Synth` with built-in voice aliases, fast voice/text validation, whole-word tech pronunciation rewrites (`src/engine/pronounce.rs`), a streaming-safe `TextChunker` (lookahead sentence boundaries that survive any LLM tokenization, abbreviation/number/URL-safe splits, markdown/emoji/code-fence/`<think>` stripping, hard length cap), and in-memory PCM/WAV encoders.
+- **Custom STT Engine (`src/stt/`)**: Pure-Rust Moonshine Streaming Tiny (CMVN/asinh/causal Conv1d frontend, 6-layer sliding-window encoder, 6-layer partial-RoPE cross-attention decoder) with AVX2/FMA and ARM NEON `dot_f32`, zero-alloc `M=1` matvec (`PHONON_THREADS` override), 20s quiet-valley chunking, n-gram repetition guard, and direct `Q8_0` GGUF loading.
 - **Quantization (`quantize-stt`)**: Converts upstream `model.safetensors` (`169 MB`) into [`kelexine/moonshine-streaming-tiny-q8`](https://huggingface.co/kelexine/moonshine-streaming-tiny-q8) (`model.q8.gguf`, `83.61 MB`, `97/161` tensors in `Q8_0`).
 - **Model Downloader (`download`)**: Pure-Rust Hugging Face downloader supporting `HF_TOKEN` / `~/.cache/huggingface/token` with clear gated-access errors for `gradium/phonon-4.5m-en-9voices`.
-- **Multi-format Audio Input (`src/capture/`)**: Pure-Rust decoding of WAV, MP3, FLAC, OGG/Vorbis, and AAC/M4A via `symphonia` + live `cpal` 16 kHz microphone capture with RMS VAD.
+- **Multi-format Audio Input (`src/capture/`)**: Pure-Rust decoding of WAV, MP3, FLAC, OGG/Vorbis, and AAC/M4A via `symphonia` with 4th-order Butterworth anti-aliasing on downsample + live `cpal` 16 kHz microphone capture with RMS VAD (`200 ms` pre-roll, `850 ms` hangover).
 - **OpenAI + WebSocket Server (`src/server/`)**: `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`, `GET /v1/voices`, `GET /v1/models`, `GET /health`, `GET /ws/tts`, and `GET /ws/stt`.
 - **Live Voice Chat (`voice-chat`)**: Full-duplex mic -> Moonshine STT -> streaming OpenAI-compatible LLM (`llama-server`, Ollama, etc.) -> `phonon-tts` live speaker output.
 
@@ -45,7 +45,7 @@ target/release/phonon-tts voices
 ### Speak live or write a WAV file
 ```sh
 target/release/phonon-tts say --voice Harper "Hello from Phonon."
-target/release/phonon-tts say --voice Sterling "$(cat inputs/Madara-speech.txt)"
+target/release/phonon-tts say --voice Sterling "$(cat artifacts/Madara-speech.txt)"
 target/release/phonon-tts say "Hello from Phonon." -o out.wav
 ```
 
@@ -59,6 +59,9 @@ target/release/phonon-tts transcribe --mic --stt-quant q8
 ```sh
 printf "Hello kelexine. This speaks sentence by sentence.\n/voice Harper\nNow in Harper's voice.\n" \
   | target/release/phonon-tts pipe
+
+# Replay the 9-voice local vs cloud debate sample
+target/release/phonon-tts pipe < artifacts/local-vs-cloud-debate.txt
 ```
 
 ### Full-duplex voice chat
@@ -90,7 +93,7 @@ curl -s -F "file=@speech.wav" http://127.0.0.1:8080/v1/audio/transcriptions
 - `src/stt/`: Custom pure-Rust Moonshine Streaming Tiny runtime + `Q8_0` GGUF writer/loader.
 - `src/download.rs`: Hugging Face model downloader with gated-access diagnostics.
 - `src/llm/`: pure, I/O-free SSE line buffering and OpenAI-compatible delta parsing used by `voice-chat`.
-- `src/resample.rs`: stateful streaming linear resampler shared by playback and mic capture.
+- `src/resample.rs`: stateful streaming linear resampler with 4th-order Butterworth anti-aliasing (`LowPass4`) when downsampling.
 - `src/playback/`: `cpal` 24 kHz live audio output sink (`playback` feature).
 - `src/capture/`: `symphonia` multi-format decoder (`stt` feature) + `cpal` 16 kHz mic capture (`playback` feature).
 - `src/server/`: `axum` OpenAI HTTP + `/ws/tts` + `/ws/stt` WebSocket server (`server` feature).
@@ -100,3 +103,9 @@ curl -s -F "file=@speech.wav" http://127.0.0.1:8080/v1/audio/transcriptions
 Code in this repository is licensed under `MIT OR Apache-2.0`.
 - `gradium/phonon-4.5m-en-9voices` weights are licensed under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) (non-commercial use only).
 - `moonshine-ai/moonshine-streaming-tiny` and [`kelexine/moonshine-streaming-tiny-q8`](https://huggingface.co/kelexine/moonshine-streaming-tiny-q8) are licensed under the **MIT License**.
+
+## History Note
+`main` history was rewritten once via force-push to remove a stray metadata comment line from `README.md` in earlier commits. If you have an existing clone or fork, re-sync with:
+```sh
+git fetch origin && git reset --hard origin/main
+```
