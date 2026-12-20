@@ -1,0 +1,16 @@
+Rotational position embedding logic in the python streaming module appears divergent from the rust implementation. Inspecting frequency calculations and dimension scaling factors to identify potential mismatch points across implementations.
+
+Rotational embedding application matches the rust implementation mathematically. Causal convolution padding and stride calculations also align with frontend processing logic. Shifting focus to mean-variance normalization and feature compression layers to
+verify parity.
+
+Feature compression and normalization layers show exact mathematical parity with the rust backend. Sliding window attention masks reveal a potential off-by-one discrepancy in boundary conditions during distance evaluation. Verifying whether the index bounds
+correctly capture the intended window width.
+
+Sliding window boundary conditions align with the backend implementation. Attention head dimensions and multi-head projection layouts also match across architectures. Remaining uncertainty shifts to the layer normalization scaling logic, specifically verifying
+whether unit offset handling in row normalization matches expected behaviors.
+
+Layer normalization scaling matches the implementation, dismissing the normalization offset hypothesis. Attention scaling factors and token ID configurations also align across architectures. Attention scaling coefficients and greedy decoding termination
+thresholds verify correctly against specification standards.
+
+Resampling audio from high sample rates to sixteen kilohertz via linear interpolation without an anti-aliasing filter causes high-frequency components to alias into the speech band. Since the audio frontend processes raw waveforms directly, this aliasing
+corrupts consonant cues before feature extraction. Implementing a low-pass filter prior to downsampling removes the high-frequency artifacts.
