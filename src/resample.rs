@@ -66,9 +66,11 @@ impl LowPass4 {
     }
 
     /// Filter a single sample in-place (Direct Form II transposed).
+    /// Non-finite inputs are replaced with `0.0` so a single NaN/Inf cannot poison the IIR state.
     #[inline]
     pub fn process_sample(&mut self, input: f32) -> f32 {
-        let x = self.sections[0].process_sample(f64::from(input));
+        let clean = if input.is_finite() { input } else { 0.0 };
+        let x = self.sections[0].process_sample(f64::from(clean));
         self.sections[1].process_sample(x) as f32
     }
 
@@ -224,6 +226,17 @@ mod tests {
             rms < 0.1,
             "expected strong anti-alias attenuation, got rms={rms}"
         );
+    }
+
+    #[test]
+    fn lowpass4_sanitizes_nan_without_poisoning_state() {
+        let mut lp = LowPass4::butterworth(48_000.0, 7_200.0);
+        assert!(lp.process_sample(f32::NAN).is_finite());
+        assert!(lp.process_sample(f32::INFINITY).is_finite());
+        for _ in 0..200 {
+            assert!(lp.process_sample(0.25).is_finite());
+        }
+        assert!((lp.process_sample(0.25) - 0.25).abs() < 1e-2);
     }
 
     #[test]
