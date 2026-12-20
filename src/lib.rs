@@ -11,6 +11,7 @@ pub mod error;
 
 #[cfg(feature = "playback")]
 pub mod playback;
+pub mod resample;
 
 #[cfg(feature = "server")]
 pub mod server;

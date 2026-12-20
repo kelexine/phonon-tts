@@ -1,5 +1,5 @@
 // Author: kelexine <https://github.com/kelexine>
-// Date: 2026-12-18
+// Date: 2026-12-19
 // Purpose: Cross-platform cpal 16 kHz mono microphone capture and energy-based utterance segmenter.
 
 use std::sync::mpsc::{self, Receiver};
@@ -7,8 +7,8 @@ use std::sync::mpsc::{self, Receiver};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 
-use crate::capture::wav_in::resample_linear;
 use crate::error::{Error, Result};
+use crate::resample::LinearResampler;
 
 /// Live microphone capture stream producing 16 kHz mono `f32` chunks.
 pub struct MicCapture {
@@ -51,6 +51,18 @@ impl MicCapture {
             .recv()
             .map_err(|_| Error::Playback("microphone stream closed".into()))
     }
+
+    /// Discard every chunk currently queued and return how many were dropped.
+    ///
+    /// Use this after the assistant finishes speaking: the queue then holds the assistant's own
+    /// voice (picked up by the microphone) and must not be mistaken for the user.
+    pub fn drain_pending(&self) -> usize {
+        let mut dropped = 0;
+        while self.rx.try_recv().is_ok() {
+            dropped += 1;
+        }
+        dropped
+    }
 }
 
 fn build_input_stream(
@@ -63,17 +75,18 @@ fn build_input_stream(
     tx: mpsc::Sender<Vec<f32>>,
 ) -> Result<Stream> {
     let err_fn = |err| tracing::error!(error = %err, "microphone input stream error");
+    let mut resampler = LinearResampler::new(in_rate, target_rate);
     let stream = match format {
         SampleFormat::F32 => device.build_input_stream(
             config,
-            move |data: &[f32], _| emit_mono(data, channels, in_rate, target_rate, &tx, |s| s),
+            move |data: &[f32], _| emit_mono(data, channels, &mut resampler, &tx, |s| s),
             err_fn,
             None,
         ),
         SampleFormat::I16 => device.build_input_stream(
             config,
             move |data: &[i16], _| {
-                emit_mono(data, channels, in_rate, target_rate, &tx, |s| {
+                emit_mono(data, channels, &mut resampler, &tx, |s| {
                     f32::from(s) / f32::from(i16::MAX)
                 });
             },
@@ -83,7 +96,7 @@ fn build_input_stream(
         SampleFormat::U16 => device.build_input_stream(
             config,
             move |data: &[u16], _| {
-                emit_mono(data, channels, in_rate, target_rate, &tx, |s| {
+                emit_mono(data, channels, &mut resampler, &tx, |s| {
                     (f32::from(s) / f32::from(u16::MAX)) * 2.0 - 1.0
                 });
             },
@@ -102,8 +115,7 @@ fn build_input_stream(
 fn emit_mono<T: Copy>(
     data: &[T],
     channels: usize,
-    in_rate: u32,
-    target_rate: u32,
+    resampler: &mut LinearResampler,
     tx: &mpsc::Sender<Vec<f32>>,
     to_f32: impl Fn(T) -> f32,
 ) {
@@ -112,7 +124,8 @@ fn emit_mono<T: Copy>(
         let sum: f32 = frame.iter().map(|&s| to_f32(s)).sum();
         mono.push(sum / channels as f32);
     }
-    let resampled = resample_linear(&mono, in_rate, target_rate);
+    let mut resampled = Vec::with_capacity(mono.len());
+    resampler.process(&mono, &mut resampled);
     if !resampled.is_empty() {
         let _ = tx.send(resampled);
     }
@@ -169,5 +182,45 @@ impl UtteranceSegmenter {
             }
         }
         None
+    }
+
+    /// Drop any partially collected utterance and return to the idle state.
+    pub fn reset(&mut self) {
+        self.buffer.clear();
+        self.in_speech = false;
+        self.silent_samples = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RATE: u32 = 16_000;
+
+    fn loud(samples: usize) -> Vec<f32> {
+        vec![0.3; samples]
+    }
+
+    fn silence(samples: usize) -> Vec<f32> {
+        vec![0.0; samples]
+    }
+
+    #[test]
+    fn emits_an_utterance_after_the_silence_hangover() {
+        let mut seg = UtteranceSegmenter::new(RATE);
+        assert!(seg.push(&loud(8_000)).is_none());
+        assert!(seg.push(&silence(4_000)).is_none());
+        let utterance = seg.push(&silence(8_000)).expect("hangover elapsed");
+        assert!(utterance.len() >= 8_000);
+    }
+
+    #[test]
+    fn reset_discards_a_partial_utterance() {
+        let mut seg = UtteranceSegmenter::new(RATE);
+        assert!(seg.push(&loud(8_000)).is_none());
+        seg.reset();
+        // Without the reset this silence would complete the earlier speech.
+        assert!(seg.push(&silence(16_000)).is_none());
     }
 }

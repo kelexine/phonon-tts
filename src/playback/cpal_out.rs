@@ -1,5 +1,5 @@
 // Author: kelexine <https://github.com/kelexine>
-// Date: 2026-12-18
+// Date: 2026-12-19
 // Purpose: Cross-platform cpal audio sink for streaming 24 kHz mono f32 PCM playback.
 
 use std::collections::VecDeque;
@@ -11,13 +11,14 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 
 use crate::error::{Error, Result};
+use crate::resample::LinearResampler;
 
 /// Live audio output player backed by `cpal`.
 pub struct AudioPlayer {
     queue: Arc<Mutex<VecDeque<f32>>>,
     _stream: Stream,
-    input_rate: u32,
-    output_rate: u32,
+    /// Carries interpolation phase across pushed chunks so they join without glitches.
+    resampler: Mutex<LinearResampler>,
 }
 
 impl AudioPlayer {
@@ -41,8 +42,7 @@ impl AudioPlayer {
         Ok(Self {
             queue,
             _stream: stream,
-            input_rate,
-            output_rate,
+            resampler: Mutex::new(LinearResampler::new(input_rate, output_rate)),
         })
     }
 
@@ -51,7 +51,10 @@ impl AudioPlayer {
         if samples.is_empty() {
             return;
         }
-        let resampled = resample_linear(samples, self.input_rate, self.output_rate);
+        let mut resampled = Vec::with_capacity(samples.len() * 2);
+        if let Ok(mut resampler) = self.resampler.lock() {
+            resampler.process(samples, &mut resampled);
+        }
         if let Ok(mut guard) = self.queue.lock() {
             guard.extend(resampled);
         }
@@ -156,37 +159,5 @@ fn fill_frames<T: Copy>(
         for ch in frame {
             *ch = converted;
         }
-    }
-}
-
-fn resample_linear(samples: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> {
-    if in_rate == out_rate || samples.is_empty() {
-        return samples.to_vec();
-    }
-    let ratio = f64::from(in_rate) / f64::from(out_rate);
-    let out_len = ((samples.len() as f64) / ratio).ceil() as usize;
-    let mut out = Vec::with_capacity(out_len);
-
-    for i in 0..out_len {
-        let pos = (i as f64) * ratio;
-        let idx = pos.floor() as usize;
-        let frac = (pos - idx as f64) as f32;
-        let a = samples[idx.min(samples.len() - 1)];
-        let b = samples[(idx + 1).min(samples.len() - 1)];
-        out.push(a + (b - a) * frac);
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn linear_resample_preserves_identity_and_scales_length() {
-        let input = vec![0.0_f32, 0.5, 1.0, 0.5];
-        assert_eq!(resample_linear(&input, 24_000, 24_000), input);
-        let up = resample_linear(&input, 24_000, 48_000);
-        assert_eq!(up.len(), 8);
     }
 }
