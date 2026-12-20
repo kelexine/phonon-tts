@@ -13,13 +13,13 @@ use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 
-/// Maximum HTTP upload size accepted by `/v1/audio/transcriptions` (`64 MiB`).
-const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
-
 use crate::engine::TtsEngine;
 use crate::error::{Error, Result};
 #[cfg(feature = "stt")]
 use crate::stt::SttEngine;
+
+/// Maximum HTTP upload size accepted by `/v1/audio/transcriptions` (`64 MiB`).
+const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Shared application state for HTTP and WebSocket handlers.
 #[derive(Clone)]

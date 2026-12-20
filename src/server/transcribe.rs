@@ -2,6 +2,8 @@
 // Date: 2026-12-18
 // Purpose: OpenAI /v1/audio/transcriptions and WebSocket /ws/stt endpoints backed by Moonshine STT.
 
+use std::collections::VecDeque;
+
 use axum::Json;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Multipart, State};
@@ -9,10 +11,14 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
+use tokio::task::JoinHandle;
 
 use crate::capture::decode_audio_to_mono;
 use crate::server::AppState;
 use crate::stt::SttEngine;
+use crate::stt::engine::find_segment_split;
+
+const MAX_SEGMENT_SECS: usize = 20;
 
 #[derive(Serialize)]
 struct TranscriptionJson {
@@ -49,8 +55,8 @@ pub async fn create_transcription(
         Ok(next) => next,
         Err(err) => {
             return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(serde_json::json!({"error":{"message": format!("multipart upload error: {err}")}})),
+                err.status(),
+                Json(serde_json::json!({"error":{"message": err.body_text()}})),
             )
                 .into_response();
         }
@@ -127,55 +133,84 @@ async fn handle_stt_socket(socket: WebSocket, stt: Option<SttEngine>) {
         return;
     }
 
+    let sample_rate = stt.sample_rate();
+    let max_segment_samples = sample_rate as usize * MAX_SEGMENT_SECS;
+    let partial_step = sample_rate as usize; // emit partial roughly every 1s of new audio
+
     let mut pcm_buf: Vec<f32> = Vec::new();
     let mut carry_byte: Option<u8> = None;
-    let partial_step = stt.sample_rate() as usize; // emit partial roughly every 1s of new audio
-    let max_window_samples = stt.sample_rate() as usize * 20; // cap rolling buffer at 20s
     let mut samples_since_partial = 0usize;
+    let mut generation = 0u64;
+    let mut pending_finals: VecDeque<Vec<f32>> = VecDeque::new();
+    let mut active_job: Option<(JobKind, JoinHandle<crate::Result<String>>)> = None;
 
-    while let Some(Ok(msg)) = receiver.next().await {
-        match msg {
-            Message::Binary(bytes) => {
-                let appended = decode_pcm_i16_le_chunk(&bytes, &mut carry_byte, &mut pcm_buf);
-                samples_since_partial += appended;
-                if pcm_buf.len() > max_window_samples {
-                    let excess = pcm_buf.len() - max_window_samples;
-                    pcm_buf.drain(..excess);
-                }
-                if samples_since_partial >= partial_step {
-                    samples_since_partial = 0;
-                    if let Ok(text) = run_stt(&stt, pcm_buf.clone()).await {
-                        let evt = serde_json::to_string(&WsSttEvent::Partial { text })
-                            .unwrap_or_default();
-                        if sender.send(Message::Text(evt.into())).await.is_err() {
-                            return;
+    loop {
+        if active_job.is_none() {
+            if let Some(seg) = pending_finals.pop_front() {
+                active_job = Some((JobKind::Final, spawn_stt(&stt, seg)));
+            } else if samples_since_partial >= partial_step && !pcm_buf.is_empty() {
+                samples_since_partial = 0;
+                active_job = Some((
+                    JobKind::Partial { generation },
+                    spawn_stt(&stt, pcm_buf.clone()),
+                ));
+            }
+        }
+
+        tokio::select! {
+            maybe_msg = receiver.next() => {
+                let Some(Ok(msg)) = maybe_msg else {
+                    break;
+                };
+                match msg {
+                    Message::Binary(bytes) => {
+                        let appended =
+                            decode_pcm_i16_le_chunk(&bytes, &mut carry_byte, &mut pcm_buf);
+                        samples_since_partial += appended;
+                        if drain_full_segments(
+                            &mut pcm_buf,
+                            sample_rate,
+                            max_segment_samples,
+                            &mut pending_finals,
+                        ) {
+                            generation += 1;
+                            samples_since_partial = 0;
                         }
                     }
-                }
-            }
-            Message::Text(raw) => {
-                if is_flush_command(&raw) && !pcm_buf.is_empty() {
-                    let samples = std::mem::take(&mut pcm_buf);
-                    carry_byte = None;
-                    samples_since_partial = 0;
-                    let text = run_stt(&stt, samples).await.unwrap_or_default();
-                    let evt =
-                        serde_json::to_string(&WsSttEvent::Final { text }).unwrap_or_default();
-                    if sender.send(Message::Text(evt.into())).await.is_err() {
-                        return;
+                    Message::Text(raw) => {
+                        if is_flush_command(&raw) && !pcm_buf.is_empty() {
+                            pending_finals.push_back(std::mem::take(&mut pcm_buf));
+                            carry_byte = None;
+                            samples_since_partial = 0;
+                            generation += 1;
+                        }
                     }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
             }
-            Message::Close(_) => break,
-            _ => {}
+            res = poll_active_job(&mut active_job), if active_job.is_some() => {
+                if let Some((kind, result)) = res
+                    && !emit_job_event(&mut sender, kind, generation, result).await
+                {
+                    return;
+                }
+            }
         }
     }
 
-    if !pcm_buf.is_empty()
-        && let Ok(text) = run_stt(&stt, pcm_buf).await
+    if let Some((kind, handle)) = active_job.take()
+        && let Ok(res) = handle.await
     {
-        let evt = serde_json::to_string(&WsSttEvent::Final { text }).unwrap_or_default();
-        let _ = sender.send(Message::Text(evt.into())).await;
+        let _ = emit_job_event(&mut sender, kind, generation, res).await;
+    }
+    if !pcm_buf.is_empty() {
+        pending_finals.push_back(pcm_buf);
+    }
+    while let Some(seg) = pending_finals.pop_front() {
+        if let Ok(res) = spawn_stt(&stt, seg).await {
+            let _ = emit_job_event(&mut sender, JobKind::Final, generation, res).await;
+        }
     }
 }
 
@@ -215,11 +250,67 @@ fn is_flush_command(raw: &str) -> bool {
         .unwrap_or(false)
 }
 
-async fn run_stt(stt: &SttEngine, samples: Vec<f32>) -> crate::Result<String> {
+enum JobKind {
+    Partial { generation: u64 },
+    Final,
+}
+
+async fn poll_active_job(
+    active: &mut Option<(JobKind, JoinHandle<crate::Result<String>>)>,
+) -> Option<(JobKind, crate::Result<String>)> {
+    let (_, handle) = active.as_mut()?;
+    let joined = handle.await;
+    let (kind, _) = active.take()?;
+    match joined {
+        Ok(res) => Some((kind, res)),
+        Err(err) => Some((
+            kind,
+            Err(crate::Error::Server(format!("stt task failed: {err}"))),
+        )),
+    }
+}
+
+async fn emit_job_event(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    kind: JobKind,
+    current_generation: u64,
+    result: crate::Result<String>,
+) -> bool {
+    let Ok(text) = result else {
+        return true;
+    };
+    let evt = match kind {
+        JobKind::Partial { generation } if generation == current_generation => {
+            WsSttEvent::Partial { text }
+        }
+        JobKind::Partial { .. } => return true,
+        JobKind::Final => WsSttEvent::Final { text },
+    };
+    let payload = serde_json::to_string(&evt).unwrap_or_default();
+    sender.send(Message::Text(payload.into())).await.is_ok()
+}
+
+/// Drain complete `>= max_segment_samples` prefixes at a quiet valley without dropping audio.
+fn drain_full_segments(
+    pcm_buf: &mut Vec<f32>,
+    sample_rate: u32,
+    max_segment_samples: usize,
+    pending_finals: &mut VecDeque<Vec<f32>>,
+) -> bool {
+    let mut drained = false;
+    while pcm_buf.len() >= max_segment_samples {
+        let split_at = find_segment_split(&pcm_buf[..max_segment_samples], sample_rate)
+            .clamp(1, max_segment_samples);
+        let segment = pcm_buf.drain(..split_at).collect::<Vec<f32>>();
+        pending_finals.push_back(segment);
+        drained = true;
+    }
+    drained
+}
+
+fn spawn_stt(stt: &SttEngine, samples: Vec<f32>) -> JoinHandle<crate::Result<String>> {
     let engine = stt.clone();
     tokio::task::spawn_blocking(move || engine.transcribe_pcm_16k(&samples))
-        .await
-        .map_err(|e| crate::Error::Server(format!("stt task failed: {e}")))?
 }
 
 #[cfg(test)]
@@ -250,5 +341,25 @@ mod tests {
         assert!(is_flush_command(r#"{"flush": true}"#));
         assert!(!is_flush_command(r#"{"flush": false}"#));
         assert!(!is_flush_command("please do not flush this sentence"));
+    }
+
+    #[test]
+    fn drain_full_segments_preserves_all_samples_at_quiet_split() {
+        let sr = 16_000u32;
+        let max_seg = sr as usize * MAX_SEGMENT_SECS;
+        let mut pcm = vec![0.4_f32; sr as usize * 45];
+        // Carve a silent valley inside [18s, 20s].
+        let quiet_start = sr as usize * 19;
+        let quiet_end = quiet_start + sr as usize / 5;
+        pcm[quiet_start..quiet_end].fill(0.0);
+        let total = pcm.len();
+
+        let mut finals = VecDeque::new();
+        assert!(drain_full_segments(&mut pcm, sr, max_seg, &mut finals));
+        assert_eq!(finals.len(), 2);
+        assert!(finals[0].len() >= quiet_start && finals[0].len() <= quiet_end);
+
+        let preserved: usize = finals.iter().map(Vec::len).sum::<usize>() + pcm.len();
+        assert_eq!(preserved, total);
     }
 }
