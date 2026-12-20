@@ -62,7 +62,7 @@ pub struct VoiceChatArgs {
 
     /// Minimum RMS level treated as speech. The threshold also adapts upward to ambient noise on
     /// its own; raise this for a microphone with constant hiss (`RUST_LOG=debug` shows levels).
-    #[arg(long, default_value_t = 0.015)]
+    #[arg(long, default_value_t = 0.004)]
     pub vad_threshold: f32,
 }
 

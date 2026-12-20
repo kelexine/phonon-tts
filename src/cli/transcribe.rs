@@ -29,7 +29,7 @@ pub struct TranscribeArgs {
     /// Minimum RMS level treated as speech with `--mic`. The threshold also adapts upward to
     /// ambient noise on its own; raise this for a microphone with constant hiss.
     /// Run with `RUST_LOG=debug` to watch the live level and noise floor.
-    #[arg(long, default_value_t = 0.015)]
+    #[arg(long, default_value_t = 0.004)]
     pub vad_threshold: f32,
 }
 
