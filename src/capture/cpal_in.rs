@@ -133,7 +133,7 @@ fn emit_mono<T: Copy>(
 }
 
 /// Absolute RMS below which audio is never treated as speech (the quiet-room default).
-const DEFAULT_MIN_THRESHOLD: f32 = 0.015;
+const DEFAULT_MIN_THRESHOLD: f32 = 0.004;
 
 /// Speech must exceed the tracked noise floor by this factor to start an utterance (~9.5 dB).
 const START_RATIO: f32 = 3.0;
@@ -158,8 +158,7 @@ const METER_INTERVAL_MS: usize = 500;
 /// Speech start/end thresholds adapt to ambient noise. The noise floor is the minimum chunk RMS
 /// seen over the last three seconds (minimum statistics): speech has gaps between words, steady
 /// noise does not, so the minimum follows the room rather than the talker. In a quiet room the
-/// thresholds stay at the absolute minimum (`0.015` RMS by default), so behavior there is
-/// unchanged. Run with `RUST_LOG=debug` to watch the live level, floor and thresholds.
+/// thresholds stay at the absolute minimum (`0.004` RMS by default), so quiet mics stay responsive. Run with `RUST_LOG=debug` to watch the live level, floor and thresholds.
 pub struct UtteranceSegmenter {
     buffer: Vec<f32>,
     pre_roll: VecDeque<f32>,
@@ -205,7 +204,7 @@ impl UtteranceSegmenter {
         }
     }
 
-    /// Override the absolute minimum RMS threshold (default `0.015`).
+    /// Override the absolute minimum RMS threshold (default `0.004`).
     ///
     /// Raise it for a mic that hisses at a constant level; non-finite or non-positive values are
     /// ignored.
@@ -522,12 +521,12 @@ mod tests {
     fn quiet_room_keeps_the_original_absolute_threshold() {
         let mut seg = UtteranceSegmenter::new(RATE);
         let mut seed = 5;
-        // 0.01 RMS room noise is below 0.015: ignored, exactly as before.
-        assert!(feed(&mut seg, &noise(RATE as usize * 3, 0.01, &mut seed)).is_empty());
-        // The old behavior on speech is preserved too.
-        let utterances = feed(&mut seg, &speech_over(0.01, RATE as usize, &mut seed));
+        // 0.002 RMS room noise is below the 0.004 default floor: ignored.
+        assert!(feed(&mut seg, &noise(RATE as usize * 3, 0.002, &mut seed)).is_empty());
+        // Speech above the threshold still segments cleanly.
+        let utterances = feed(&mut seg, &speech_over(0.002, RATE as usize, &mut seed));
         assert!(utterances.is_empty()); // still inside the hangover
-        let done = feed(&mut seg, &noise(RATE as usize * 2, 0.01, &mut seed));
+        let done = feed(&mut seg, &noise(RATE as usize * 2, 0.002, &mut seed));
         assert_eq!(done.len(), 1);
     }
 
