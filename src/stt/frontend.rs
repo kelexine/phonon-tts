@@ -154,18 +154,24 @@ impl AudioFrontend {
 
         let mut frames = Vec::with_capacity(num_frames * self.frame_len);
         for frame in audio[..num_frames * self.frame_len].chunks_exact(self.frame_len) {
-            let mean = frame.iter().sum::<f32>() / self.frame_len as f32;
+            let mean = frame
+                .iter()
+                .map(|&s| if s.is_finite() { s } else { 0.0 })
+                .sum::<f32>()
+                / self.frame_len as f32;
             let var = frame
                 .iter()
                 .map(|&s| {
-                    let d = s - mean;
+                    let clean = if s.is_finite() { s } else { 0.0 };
+                    let d = clean - mean;
                     d * d
                 })
                 .sum::<f32>()
                 / self.frame_len as f32;
             let inv_rms = 1.0 / (var + 1e-6).sqrt();
             for &s in frame {
-                let norm = (s - mean) * inv_rms;
+                let clean = if s.is_finite() { s } else { 0.0 };
+                let norm = (clean - mean) * inv_rms;
                 frames.push((self.comp_scale * norm).asinh());
             }
         }

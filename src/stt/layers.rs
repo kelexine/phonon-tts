@@ -208,32 +208,46 @@ impl LinearLayer {
 
     /// Zero-allocation matrix-vector multiply for `M = 1` decoder steps.
     pub fn forward_1d(&self, input: &[f32], out: &mut [f32]) -> Result<()> {
-        match self {
+        let (in_features, out_features) = match self {
             Self::F32 {
-                weight,
-                bias,
                 in_features,
                 out_features,
                 ..
-            } => {
+            }
+            | Self::Q8 {
+                in_features,
+                out_features,
+                ..
+            } => (*in_features, *out_features),
+        };
+        if input.len() != in_features {
+            return Err(Error::InvalidArgument(format!(
+                "forward_1d input length mismatch: expected {in_features}, got {}",
+                input.len()
+            )));
+        }
+        if out.len() != out_features {
+            return Err(Error::InvalidArgument(format!(
+                "forward_1d output length mismatch: expected {out_features}, got {}",
+                out.len()
+            )));
+        }
+
+        match self {
+            Self::F32 { weight, bias, .. } => {
                 matvec_f32(
                     weight,
                     input,
                     bias.as_deref(),
-                    *in_features,
-                    *out_features,
+                    in_features,
+                    out_features,
                     out,
                 );
                 Ok(())
             }
-            Self::Q8 {
-                weight,
-                bias,
-                in_features,
-                out_features,
-            } => {
+            Self::Q8 { weight, bias, .. } => {
                 weight
-                    .matmul_t((1, *in_features, *out_features), input, out)
+                    .matmul_t((1, in_features, out_features), input, out)
                     .map_err(xn_err)?;
                 if let Some(b) = bias {
                     for (dst, &bv) in out.iter_mut().zip(b) {
@@ -253,6 +267,7 @@ impl LinearLayer {
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     use std::arch::aarch64::{vaddq_f32, vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32};
 
+    debug_assert_eq!(a.len(), b.len(), "dot_f32 slice lengths must match");
     let n = a.len().min(b.len());
     let mut i = 0usize;
     // SAFETY: `aarch64` always guarantees NEON (`asimd`). Loop bounds ensure
@@ -301,9 +316,11 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 #[inline]
 #[must_use]
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len(), "dot_f32 slice lengths must match");
+    let n = a.len().min(b.len());
     let mut acc = [0.0_f32; 8];
-    let (a_chunks, a_rem) = a.as_chunks::<8>();
-    let (b_chunks, b_rem) = b.as_chunks::<8>();
+    let (a_chunks, a_rem) = a[..n].as_chunks::<8>();
+    let (b_chunks, b_rem) = b[..n].as_chunks::<8>();
     for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
         for i in 0..8 {
             acc[i] += ac[i] * bc[i];
@@ -506,22 +523,37 @@ fn erf_approx(x: f32) -> f32 {
     sign * y
 }
 
-/// Numerically stable in-place softmax over a slice.
+/// Numerically stable in-place softmax over a slice (safe on all-`-inf` / non-finite rows).
 pub fn softmax_inplace(logits: &mut [f32]) {
     if logits.is_empty() {
         return;
     }
-    let max_val = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let max_val = logits
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !max_val.is_finite() {
+        logits.fill(0.0);
+        return;
+    }
     let mut sum = 0.0_f32;
     for v in logits.iter_mut() {
-        *v = (*v - max_val).exp();
-        sum += *v;
+        if v.is_finite() {
+            let e = (*v - max_val).exp();
+            *v = e;
+            sum += e;
+        } else {
+            *v = 0.0;
+        }
     }
-    if sum > 0.0 {
+    if sum > 0.0 && sum.is_finite() {
         let inv = 1.0 / sum;
         for v in logits.iter_mut() {
             *v *= inv;
         }
+    } else {
+        logits.fill(0.0);
     }
 }
 
@@ -535,6 +567,24 @@ mod tests {
         let b: Vec<f32> = (0..40).map(|i| (39 - i) as f32 * 0.05).collect();
         let expected: f32 = a.iter().zip(&b).map(|(&x, &y)| x * y).sum();
         assert!((dot_f32(&a, &b) - expected).abs() < 1e-4);
+
+        // Odd length exercises scalar tail path.
+        let ao: Vec<f32> = (0..23).map(|i| i as f32 * 0.2).collect();
+        let bo: Vec<f32> = (0..23).map(|i| (22 - i) as f32 * 0.1).collect();
+        let expected_odd: f32 = ao.iter().zip(&bo).map(|(&x, &y)| x * y).sum();
+        assert!((dot_f32(&ao, &bo) - expected_odd).abs() < 1e-4);
+    }
+
+    #[test]
+    fn softmax_handles_all_neg_inf_and_nan() {
+        let mut all_inf = [f32::NEG_INFINITY, f32::NEG_INFINITY];
+        softmax_inplace(&mut all_inf);
+        assert!(all_inf.iter().all(|&v| v == 0.0));
+
+        let mut with_nan = [f32::NAN, 0.0, 0.0];
+        softmax_inplace(&mut with_nan);
+        assert!(with_nan.iter().all(|v| v.is_finite()));
+        assert!((with_nan[1] - 0.5).abs() < 1e-6);
     }
 
     #[test]
