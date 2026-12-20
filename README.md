@@ -8,7 +8,7 @@
 ## Features
 - **TTS Engine (`src/engine/`)**: Wraps `ptts::Synth` with built-in voice aliases, fast voice/text validation, whole-word tech pronunciation rewrites (`src/engine/pronounce.rs`), a streaming-safe `TextChunker` (lookahead sentence boundaries that survive any LLM tokenization, abbreviation/number/URL-safe splits, markdown/emoji/code-fence/`<think>` stripping, hard length cap), and in-memory PCM/WAV encoders.
 - **Custom STT Engine (`src/stt/`)**: Pure-Rust Moonshine Streaming Tiny (CMVN/asinh/causal Conv1d frontend, 6-layer sliding-window encoder, 6-layer partial-RoPE cross-attention decoder) with AVX2/FMA and ARM NEON `dot_f32`, zero-alloc `M=1` matvec (`PHONON_THREADS` override), 20s quiet-valley chunking, n-gram repetition guard, and direct `Q8_0` GGUF loading.
-- **Quantization (`quantize-stt`)**: Converts upstream `model.safetensors` (`169 MB`) into [`kelexine/moonshine-streaming-tiny-q8`](https://huggingface.co/kelexine/moonshine-streaming-tiny-q8) (`model.q8.gguf`, `83.61 MB`, `97/161` tensors in `Q8_0`).
+- **Quantization (`quantize-stt`)**: Converts upstream `model.safetensors` (`169 MB`) into [`kelexine/moonshine-streaming-tiny-q8`](https://huggingface.co/kelexine/moonshine-streaming-tiny-q8) (`moonshine-streaming-tiny-Q8_0.gguf`, `83.61 MB`, `97/161` tensors in `Q8_0`).
 - **Model Downloader (`download`)**: Pure-Rust Hugging Face downloader supporting `HF_TOKEN` / `~/.cache/huggingface/token` with clear gated-access errors for `gradium/phonon-4.5m-en-9voices`.
 - **Multi-format Audio Input (`src/capture/`)**: Pure-Rust decoding of WAV, MP3, FLAC, OGG/Vorbis, and AAC/M4A via `symphonia` with 4th-order Butterworth anti-aliasing on downsample + live `cpal` 16 kHz microphone capture with RMS VAD (`200 ms` pre-roll, `850 ms` hangover).
 - **OpenAI + WebSocket Server (`src/server/`)**: `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`, `GET /v1/voices`, `GET /v1/models`, `GET /health`, `GET /ws/tts`, and `GET /ws/stt`.
@@ -55,7 +55,7 @@ target/release/phonon-tts transcribe --stt-quant q8 path/to/audio.mp3
 target/release/phonon-tts transcribe --mic --stt-quant q8
 ```
 
-Notes: the mic VAD adapts to ambient noise. It tracks the room's noise floor (the minimum level over the last 3 s) and requires speech to start at about 3x that floor and to stay above about 2x it, never below `--vad-threshold` (default `0.015` RMS), so a quiet room behaves as before. Use `RUST_LOG=debug` to watch the live level, floor and thresholds, and raise `--vad-threshold` for a microphone with constant hiss. An energy VAD cannot tell speech from a loud non-speech burst (a passing motorbike); such bursts may still produce a spurious transcript.
+Notes: the mic VAD adapts to ambient noise. It tracks the room's noise floor (the minimum level over the last 3 s) and requires speech to start at about 3x that floor and to stay above about 2x it, never below `--vad-threshold` (default `0.004` RMS). Use `RUST_LOG=debug` to watch the live level, floor and thresholds, and raise `--vad-threshold` for a microphone with constant hiss. An energy VAD cannot tell speech from a loud non-speech burst (a passing motorbike); such bursts may still produce a spurious transcript.
 
 ### Stream from stdin / LLM pipe
 ```sh
