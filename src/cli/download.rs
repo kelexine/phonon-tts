@@ -44,7 +44,7 @@ pub struct DownloadArgs {
     #[arg(long, default_value = DEFAULT_STT_WEIGHTS_DIR)]
     pub stt_dir: PathBuf,
 
-    /// Download upstream F32 `model.safetensors` instead of pre-quantized `model.q8.gguf`.
+    /// Download upstream F32 `model.safetensors` instead of pre-quantized `moonshine-streaming-tiny-Q8_0.gguf`.
     #[arg(long)]
     pub stt_upstream: bool,
 

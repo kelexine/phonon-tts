@@ -18,8 +18,11 @@ pub struct QuantizeSttArgs {
     )]
     pub input: PathBuf,
 
-    /// Output `model.q8.gguf` path.
-    #[arg(long, default_value = "weights/moonshine-streaming-tiny/model.q8.gguf")]
+    /// Output `moonshine-streaming-tiny-Q8_0.gguf` path.
+    #[arg(
+        long,
+        default_value = "weights/moonshine-streaming-tiny/moonshine-streaming-tiny-Q8_0.gguf"
+    )]
     pub output: PathBuf,
 }
 
