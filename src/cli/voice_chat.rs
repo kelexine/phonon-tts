@@ -1,20 +1,30 @@
 // Author: kelexine <https://github.com/kelexine>
-// Date: 2026-12-18
+// Date: 2026-12-19
 // Purpose: Full-duplex voice-in -> LLM -> phonon-tts voice-out interactive loop (`voice-chat`).
 
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Args;
 use futures_util::StreamExt;
 use phonon_tts::capture::{MicCapture, UtteranceSegmenter};
 use phonon_tts::config::EngineConfig;
-use phonon_tts::engine::{SynthesisRequest, TextChunker, TtsEngine};
+use phonon_tts::engine::{SynthesisRequest, TextChunker, TtsEngine, has_speakable_content};
+use phonon_tts::llm::{SseEvent, SseLineBuffer, parse_chat_line};
 use phonon_tts::playback::AudioPlayer;
 use phonon_tts::stt::{DEFAULT_STT_WEIGHTS_DIR, SttConfig, SttEngine, SttQuantMode};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+
+/// Time allowed to establish the TCP/TLS connection to the LLM endpoint.
+const LLM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest silence tolerated on an open LLM stream before the turn is abandoned.
+const LLM_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Room-reverb allowance after playback ends, before the microphone queue is discarded.
+const ECHO_TAIL_GUARD: Duration = Duration::from_millis(250);
 
 /// Arguments for `phonon-tts voice-chat`.
 #[derive(Debug, Args)]
@@ -38,6 +48,10 @@ pub struct VoiceChatArgs {
     )]
     pub system: String,
 
+    /// Maximum chat messages kept in context (the system prompt is always kept; 0 = unlimited).
+    #[arg(long, default_value_t = 24)]
+    pub max_history: usize,
+
     /// Path to Moonshine Streaming weights directory.
     #[arg(long, default_value = DEFAULT_STT_WEIGHTS_DIR)]
     pub stt_weights: PathBuf,
@@ -47,26 +61,19 @@ pub struct VoiceChatArgs {
     pub stt_quant: SttQuantMode,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct ChatMessage {
     role: String,
     content: String,
 }
 
-#[derive(Deserialize)]
-struct SseChunk {
-    choices: Vec<SseChoice>,
-}
-
-#[derive(Deserialize)]
-struct SseChoice {
-    delta: SseDelta,
-}
-
-#[derive(Deserialize)]
-struct SseDelta {
-    #[serde(default)]
-    content: Option<String>,
+impl ChatMessage {
+    fn new(role: &str, content: impl Into<String>) -> Self {
+        Self {
+            role: role.to_string(),
+            content: content.into(),
+        }
+    }
 }
 
 /// Run the full-duplex `voice-chat` loop.
@@ -86,36 +93,35 @@ pub fn run(engine_cfg: &EngineConfig, args: &VoiceChatArgs) -> Result<()> {
         .enable_all()
         .build()
         .context("failed to initialize tokio runtime")?;
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .connect_timeout(LLM_CONNECT_TIMEOUT)
+        .build()
+        .context("failed to build HTTP client")?;
 
-    let speaking = Arc::new(AtomicBool::new(false));
-    let mut history = vec![ChatMessage {
-        role: "system".to_string(),
-        content: args.system.clone(),
-    }];
+    let mut history = vec![ChatMessage::new("system", args.system.clone())];
 
     eprintln!("Voice chat ready. Speak into your mic (Ctrl+C to exit)...");
 
     loop {
         let chunk = mic.recv()?;
-        if speaking.load(Ordering::Relaxed) {
-            continue;
-        }
         let Some(utterance) = segmenter.push(&chunk) else {
             continue;
         };
 
-        let user_text = stt.transcribe_pcm_16k(&utterance)?;
+        let user_text = match stt.transcribe_pcm_16k(&utterance) {
+            Ok(text) => text,
+            Err(err) => {
+                tracing::warn!(error = %err, "transcription failed; waiting for the next utterance");
+                continue;
+            }
+        };
         if user_text.is_empty() {
             continue;
         }
         println!("\n[You]: {user_text}");
-        history.push(ChatMessage {
-            role: "user".to_string(),
-            content: user_text,
-        });
+        history.push(ChatMessage::new("user", user_text));
+        trim_history(&mut history, args.max_history);
 
-        speaking.store(true, Ordering::Relaxed);
         let reply = rt.block_on(stream_llm_and_speak(
             &client,
             args,
@@ -124,18 +130,60 @@ pub fn run(engine_cfg: &EngineConfig, args: &VoiceChatArgs) -> Result<()> {
             &player,
             engine_cfg.default_voice.as_deref(),
         ));
-        speaking.store(false, Ordering::Relaxed);
+        record_turn(&mut history, reply);
 
-        match reply {
-            Ok(assistant_text) if !assistant_text.is_empty() => {
-                history.push(ChatMessage {
-                    role: "assistant".to_string(),
-                    content: assistant_text,
-                });
-            }
-            Ok(_) => {}
-            Err(err) => tracing::error!(error = %err, "LLM/TTS turn failed"),
+        // The microphone kept listening while the assistant spoke, so its queue now holds the
+        // assistant's own voice. Let the room tail off, then discard it before listening again.
+        std::thread::sleep(ECHO_TAIL_GUARD);
+        let dropped = mic.drain_pending();
+        segmenter.reset();
+        tracing::debug!(
+            dropped_chunks = dropped,
+            "discarded microphone audio captured during playback"
+        );
+    }
+}
+
+/// Keep the system prompt plus the newest `max_messages` messages (0 = unlimited).
+///
+/// The retained conversation never starts with an assistant message, which strict chat templates
+/// reject.
+fn trim_history(history: &mut Vec<ChatMessage>, max_messages: usize) {
+    if max_messages == 0 {
+        return;
+    }
+    let first_kept_slot = usize::from(history.first().is_some_and(|m| m.role == "system"));
+    let keep_from = history
+        .len()
+        .saturating_sub(max_messages)
+        .max(first_kept_slot);
+    history.drain(first_kept_slot..keep_from);
+    while history
+        .get(first_kept_slot)
+        .is_some_and(|m| m.role == "assistant")
+    {
+        history.remove(first_kept_slot);
+    }
+}
+
+/// Fold the outcome of one LLM/TTS turn into the conversation history.
+///
+/// A failed or empty turn removes its dangling user message, so the history never holds two
+/// consecutive user messages (which strict chat templates reject).
+fn record_turn(history: &mut Vec<ChatMessage>, outcome: Result<String>) {
+    match outcome {
+        Ok(text) if !text.trim().is_empty() => history.push(ChatMessage::new("assistant", text)),
+        Ok(_) => drop_dangling_user(history),
+        Err(err) => {
+            tracing::error!(error = %err, "LLM/TTS turn failed");
+            drop_dangling_user(history);
         }
+    }
+}
+
+fn drop_dangling_user(history: &mut Vec<ChatMessage>) {
+    if history.last().is_some_and(|m| m.role == "user") {
+        history.pop();
     }
 }
 
@@ -167,43 +215,50 @@ async fn stream_llm_and_speak(
     }
 
     let mut stream = resp.bytes_stream();
-    let mut sse_buf = String::new();
+    let mut lines = SseLineBuffer::default();
     let mut full_reply = String::new();
     let mut chunker = TextChunker::default();
+    let mut finished = false;
 
     print!("[Assistant]: ");
-    while let Some(item) = stream.next().await {
-        let bytes = item?;
-        sse_buf.push_str(&String::from_utf8_lossy(&bytes));
+    while !finished {
+        let batch = match tokio::time::timeout(LLM_STREAM_IDLE_TIMEOUT, stream.next()).await {
+            Err(_) => anyhow::bail!(
+                "LLM stream stalled: no data for {}s",
+                LLM_STREAM_IDLE_TIMEOUT.as_secs()
+            ),
+            Ok(Some(item)) => lines.push(&item.context("LLM stream error")?),
+            Ok(None) => {
+                finished = true;
+                lines.finish().into_iter().collect()
+            }
+        };
 
-        while let Some(pos) = sse_buf.find('\n') {
-            let line = sse_buf[..pos].trim().to_string();
-            sse_buf.drain(..pos + 1);
-            if let Some(delta) = parse_sse_delta(&line) {
-                print!("{delta}");
-                full_reply.push_str(&delta);
-                for phrase in chunker.push(&delta) {
-                    speak_phrase(tts, player, &phrase, voice)?;
+        for line in batch {
+            match parse_chat_line(&line) {
+                SseEvent::Delta(delta) => {
+                    print!("{delta}");
+                    let _ = std::io::stdout().flush();
+                    full_reply.push_str(&delta);
+                    for phrase in chunker.push(&delta) {
+                        speak_phrase(tts, player, &phrase, voice)?;
+                    }
                 }
+                SseEvent::Done => {
+                    finished = true;
+                    break;
+                }
+                SseEvent::Ignore => {}
             }
         }
     }
     println!();
 
-    if let Some(tail) = chunker.flush() {
-        speak_phrase(tts, player, &tail, voice)?;
+    for phrase in chunker.finish() {
+        speak_phrase(tts, player, &phrase, voice)?;
     }
     player.drain();
     Ok(full_reply)
-}
-
-fn parse_sse_delta(line: &str) -> Option<String> {
-    let data = line.strip_prefix("data: ")?.trim();
-    if data == "[DONE]" {
-        return None;
-    }
-    let parsed: SseChunk = serde_json::from_str(data).ok()?;
-    parsed.choices.into_iter().next()?.delta.content
 }
 
 fn speak_phrase(
@@ -212,6 +267,10 @@ fn speak_phrase(
     phrase: &str,
     voice: Option<&str>,
 ) -> Result<()> {
+    // The engine rejects text without a letter or digit; one stray "…" must not kill the turn.
+    if !has_speakable_content(phrase) {
+        return Ok(());
+    }
     let mut req = SynthesisRequest::new(phrase);
     if let Some(v) = voice {
         req = req.with_voice(v);
@@ -220,4 +279,80 @@ fn speak_phrase(
         player.push_samples(&chunk?);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(role: &str, content: &str) -> ChatMessage {
+        ChatMessage::new(role, content)
+    }
+
+    fn roles(history: &[ChatMessage]) -> Vec<&str> {
+        history.iter().map(|m| m.role.as_str()).collect()
+    }
+
+    #[test]
+    fn trim_history_keeps_system_and_newest_messages() {
+        let mut h = vec![
+            msg("system", "s"),
+            msg("user", "u1"),
+            msg("assistant", "a1"),
+            msg("user", "u2"),
+            msg("assistant", "a2"),
+            msg("user", "u3"),
+        ];
+        trim_history(&mut h, 3);
+        assert_eq!(roles(&h), vec!["system", "user", "assistant", "user"]);
+        assert_eq!(h[1].content, "u2");
+    }
+
+    #[test]
+    fn trim_history_never_starts_the_conversation_with_an_assistant_reply() {
+        let mut h = vec![
+            msg("system", "s"),
+            msg("user", "u1"),
+            msg("assistant", "a1"),
+            msg("user", "u2"),
+        ];
+        trim_history(&mut h, 2); // would keep [a1, u2]
+        assert_eq!(roles(&h), vec!["system", "user"]);
+        assert_eq!(h[1].content, "u2");
+    }
+
+    #[test]
+    fn trim_history_zero_means_unlimited_and_short_histories_are_untouched() {
+        let mut h = vec![msg("system", "s"), msg("user", "u1")];
+        trim_history(&mut h, 0);
+        assert_eq!(h.len(), 2);
+        trim_history(&mut h, 10);
+        assert_eq!(h.len(), 2);
+    }
+
+    #[test]
+    fn trim_history_works_without_a_system_message() {
+        let mut h = vec![msg("user", "u1"), msg("assistant", "a1"), msg("user", "u2")];
+        trim_history(&mut h, 2);
+        assert_eq!(roles(&h), vec!["user"]);
+        assert_eq!(h[0].content, "u2");
+    }
+
+    #[test]
+    fn record_turn_appends_the_assistant_reply() {
+        let mut h = vec![msg("system", "s"), msg("user", "hi")];
+        record_turn(&mut h, Ok("hello".into()));
+        assert_eq!(roles(&h), vec!["system", "user", "assistant"]);
+    }
+
+    #[test]
+    fn record_turn_drops_the_dangling_user_message_on_failure_or_empty_reply() {
+        let mut failed = vec![msg("system", "s"), msg("user", "hi")];
+        record_turn(&mut failed, Err(anyhow::anyhow!("connection refused")));
+        assert_eq!(roles(&failed), vec!["system"]);
+
+        let mut empty = vec![msg("system", "s"), msg("user", "hi")];
+        record_turn(&mut empty, Ok("   ".into()));
+        assert_eq!(roles(&empty), vec!["system"]);
+    }
 }

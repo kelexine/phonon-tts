@@ -1,5 +1,5 @@
 // Author: kelexine <https://github.com/kelexine>
-// Date: 2026-12-18
+// Date: 2026-12-19
 // Purpose: Library root exporting the Phonon TTS engine, Moonshine STT engine, audio I/O, and server.
 
 pub mod capture;
@@ -8,6 +8,7 @@ pub mod config;
 pub mod download;
 pub mod engine;
 pub mod error;
+pub mod llm;
 
 #[cfg(feature = "playback")]
 pub mod playback;
