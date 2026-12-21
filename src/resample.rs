@@ -167,6 +167,34 @@ impl LinearResampler {
         self.prev = src[src.len() - 1];
     }
 
+    /// Flush any remaining interpolated samples at end-of-stream by holding the final value.
+    pub fn finish(&mut self, out: &mut Vec<f32>) {
+        if self.passthrough {
+            return;
+        }
+        // `self.pos` is already relative to the end of the last chunk (`-1.0` == `self.prev`).
+        while self.pos < 0.0 {
+            out.push(self.prev);
+            self.pos += self.step;
+        }
+        self.reset();
+    }
+
+    /// Resample an entire buffer in one shot, including the trailing boundary sample.
+    #[must_use]
+    pub fn resample_once(samples: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> {
+        if in_rate == out_rate || samples.is_empty() || in_rate == 0 || out_rate == 0 {
+            return samples.to_vec();
+        }
+        let ratio = f64::from(in_rate) / f64::from(out_rate);
+        let out_len = ((samples.len() as f64) / ratio).ceil() as usize;
+        let mut out = Vec::with_capacity(out_len);
+        let mut rs = Self::new(in_rate, out_rate);
+        rs.process(samples, &mut out);
+        rs.finish(&mut out);
+        out
+    }
+
     /// Forget all carried state (for example after discarding queued audio).
     pub fn reset(&mut self) {
         self.pos = 0.0;
@@ -286,6 +314,14 @@ mod tests {
         let input = vec![0.25_f32; 24_000]; // exactly one second
         let out = chunked(&input, 1_000, 24_000, 44_100);
         assert!(out.len().abs_diff(44_100) <= 2, "got {}", out.len());
+    }
+
+    #[test]
+    fn resample_once_flushes_trailing_sample_to_ceil_length() {
+        let out = LinearResampler::resample_once(&[0.0, 1.0, 2.0, 3.0], 24_000, 48_000);
+        assert_eq!(out, vec![0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.0]);
+        let exact = LinearResampler::resample_once(&[0.25; 2400], 24_000, 16_000);
+        assert_eq!(exact.len(), 1600);
     }
 
     #[test]
