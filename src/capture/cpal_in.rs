@@ -1,5 +1,5 @@
 // Author: kelexine <https://github.com/kelexine>
-// Date: 2026-12-20
+// Date: 2026-12-21
 // Purpose: Cross-platform cpal 16 kHz mono microphone capture and energy-based utterance segmenter.
 
 use std::collections::VecDeque;
@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, Receiver};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 
+use crate::capture::split::find_segment_split;
 use crate::error::{Error, Result};
 use crate::resample::LinearResampler;
 
@@ -158,7 +159,14 @@ const METER_INTERVAL_MS: usize = 500;
 /// Speech start/end thresholds adapt to ambient noise. The noise floor is the minimum chunk RMS
 /// seen over the last three seconds (minimum statistics): speech has gaps between words, steady
 /// noise does not, so the minimum follows the room rather than the talker. In a quiet room the
-/// thresholds stay at the absolute minimum (`0.004` RMS by default), so quiet mics stay responsive. Run with `RUST_LOG=debug` to watch the live level, floor and thresholds.
+/// thresholds stay at the absolute minimum (`0.004` RMS by default), so quiet mics stay responsive.
+///
+/// The floor is frozen while an utterance is open, so long speech cannot drag it upward and cut
+/// itself off. Utterances are capped at 20 s: the cut lands at the quietest point of the last two
+/// seconds and the tail carries into the next segment. If the audio never paused during those
+/// 20 s it was steady noise rather than speech, so the floor is re-learned from it (this also
+/// recovers from a sudden jump in room noise). Run with `RUST_LOG=debug` to watch the live
+/// level, floor and thresholds.
 pub struct UtteranceSegmenter {
     buffer: Vec<f32>,
     pre_roll: VecDeque<f32>,
@@ -174,6 +182,11 @@ pub struct UtteranceSegmenter {
     block_min: f32,
     block_filled: usize,
     block_samples: usize,
+    sample_rate: u32,
+    /// Noise floor frozen at utterance onset; the thresholds use it while speaking.
+    speech_floor: f32,
+    /// Quietest 100 ms block since onset: evidence of whether the audio ever paused.
+    speech_block_min: f32,
     meter_samples: usize,
     meter_interval_samples: usize,
 }
@@ -199,6 +212,9 @@ impl UtteranceSegmenter {
             block_min: f32::INFINITY,
             block_filled: 0,
             block_samples: ((sr * FLOOR_BLOCK_MS) / 1000).max(1),
+            sample_rate,
+            speech_floor: 0.0,
+            speech_block_min: f32::INFINITY,
             meter_samples: 0,
             meter_interval_samples: ((sr * METER_INTERVAL_MS) / 1000).max(1),
         }
@@ -227,9 +243,18 @@ impl UtteranceSegmenter {
         if tracked.is_finite() { tracked } else { 0.0 }
     }
 
-    /// `(start, end)` RMS thresholds derived from the current noise floor.
+    /// `(start, end)` RMS thresholds: from the live floor when idle, from the frozen onset floor
+    /// while an utterance is open.
     fn thresholds(&self) -> (f32, f32) {
-        let floor = self.noise_floor();
+        let floor = if self.in_speech {
+            self.speech_floor
+        } else {
+            self.noise_floor()
+        };
+        self.thresholds_for(floor)
+    }
+
+    fn thresholds_for(&self, floor: f32) -> (f32, f32) {
         let ceiling = MAX_ADAPTIVE_THRESHOLD.max(self.min_threshold);
         let clamp = |ratio: f32| (ratio * floor).max(self.min_threshold).min(ceiling);
         (clamp(START_RATIO), clamp(END_RATIO))
@@ -239,9 +264,14 @@ impl UtteranceSegmenter {
         self.block_min = self.block_min.min(rms);
         self.block_filled += samples;
         if self.block_filled >= self.block_samples {
-            self.floor_blocks.push_back(self.block_min);
-            if self.floor_blocks.len() > FLOOR_WINDOW_BLOCKS {
-                self.floor_blocks.pop_front();
+            if self.in_speech {
+                // Speech never feeds the floor; it only records whether the audio ever paused.
+                self.speech_block_min = self.speech_block_min.min(self.block_min);
+            } else {
+                self.floor_blocks.push_back(self.block_min);
+                if self.floor_blocks.len() > FLOOR_WINDOW_BLOCKS {
+                    self.floor_blocks.pop_front();
+                }
             }
             self.block_min = f32::INFINITY;
             self.block_filled = 0;
@@ -295,13 +325,18 @@ impl UtteranceSegmenter {
             if !self.in_speech {
                 self.in_speech = true;
                 self.speech_samples = 0;
+                self.speech_floor = self.noise_floor();
+                self.speech_block_min = f32::INFINITY;
+                // Fresh block statistics, so pre-onset quiet audio does not count as a pause.
+                self.block_min = f32::INFINITY;
+                self.block_filled = 0;
                 self.buffer.extend(self.pre_roll.drain(..));
             }
             self.silent_samples = 0;
             self.speech_samples += chunk.len();
             self.buffer.extend_from_slice(chunk);
             if self.buffer.len() >= self.max_utterance_samples {
-                return self.finish_utterance();
+                return self.flush_at_cap();
             }
             return None;
         }
@@ -309,15 +344,22 @@ impl UtteranceSegmenter {
         if self.in_speech {
             self.buffer.extend_from_slice(chunk);
             self.silent_samples += chunk.len();
-            if self.silent_samples >= self.hangover_samples
-                || self.buffer.len() >= self.max_utterance_samples
-            {
+            if self.silent_samples >= self.hangover_samples {
                 return self.finish_utterance();
+            }
+            if self.buffer.len() >= self.max_utterance_samples {
+                return self.flush_at_cap();
             }
         } else {
             self.push_pre_roll(chunk);
         }
         None
+    }
+
+    /// Return the currently buffered active-speech samples, or an empty slice while idle.
+    #[must_use]
+    pub fn active_buffer(&self) -> &[f32] {
+        if self.in_speech { &self.buffer } else { &[] }
     }
 
     /// Drop any partially collected utterance and pre-roll buffer, returning to idle.
@@ -329,6 +371,7 @@ impl UtteranceSegmenter {
         self.in_speech = false;
         self.speech_samples = 0;
         self.silent_samples = 0;
+        self.speech_block_min = f32::INFINITY;
     }
 
     fn finish_utterance(&mut self) -> Option<Vec<f32>> {
@@ -342,6 +385,39 @@ impl UtteranceSegmenter {
             self.buffer.clear();
             None
         }
+    }
+
+    /// The utterance hit the length cap: emit everything up to the quietest point near the cap and
+    /// keep the rest as the start of the next segment (the utterance stays open).
+    fn flush_at_cap(&mut self) -> Option<Vec<f32>> {
+        let cap = self.max_utterance_samples;
+        let split_at = find_segment_split(&self.buffer[..cap], self.sample_rate).clamp(1, cap);
+        let tail = self.buffer.split_off(split_at);
+        let head = std::mem::replace(&mut self.buffer, tail);
+        let head_has_speech = self.speech_samples >= self.min_speech_samples;
+
+        // Not one 100 ms block stayed below the onset threshold: steady noise, not speech.
+        let (onset_threshold, _) = self.thresholds_for(self.speech_floor);
+        let steady = self.speech_block_min.is_finite() && self.speech_block_min >= onset_threshold;
+        if steady {
+            tracing::warn!(
+                level = self.speech_block_min,
+                "audio never paused for the full utterance cap; re-learning the noise floor"
+            );
+            self.floor_blocks.clear();
+            self.floor_blocks.push_back(self.speech_block_min);
+            self.speech_floor = self.speech_block_min;
+        }
+        self.speech_block_min = f32::INFINITY;
+
+        let tail_len = self.buffer.len();
+        self.silent_samples = self.silent_samples.min(tail_len);
+        self.speech_samples = if steady {
+            0
+        } else {
+            tail_len - self.silent_samples
+        };
+        head_has_speech.then_some(head)
     }
 
     fn push_pre_roll(&mut self, chunk: &[f32]) {
@@ -400,7 +476,31 @@ mod tests {
             }
         }
         let u = emitted.expect("max utterance cap should flush");
-        assert_eq!(u.len(), RATE as usize * 20);
+        // The cut lands in the last two seconds before the cap, never past it.
+        let (lo, hi) = (RATE as usize * 18, RATE as usize * 20);
+        assert!((lo..=hi).contains(&u.len()), "len {}", u.len());
+    }
+
+    #[test]
+    fn cap_cut_lands_in_the_quiet_valley_and_keeps_the_tail() {
+        let mut seg = UtteranceSegmenter::new(RATE);
+        let sr = RATE as usize;
+        // 19 s speech, a 0.2 s dip (shorter than the hangover), 3 s speech, then silence.
+        let mut signal = loud(sr * 19);
+        signal.extend(silence(sr / 5));
+        signal.extend(loud(sr * 3));
+        signal.extend(silence(sr * 2));
+
+        let utterances = feed(&mut seg, &signal);
+        assert_eq!(utterances.len(), 2);
+        let first = utterances[0].len();
+        assert!(
+            (sr * 19..=sr * 19 + sr / 5).contains(&first),
+            "cut at {first}"
+        );
+        // Nothing is lost: the tail rides into the second utterance through its hangover.
+        let hangover = sr * 85 / 100;
+        assert_eq!(first + utterances[1].len(), sr * 22 + sr / 5 + hangover);
     }
 
     #[test]
@@ -465,6 +565,37 @@ mod tests {
             .chunks(CHUNK)
             .filter_map(|chunk| seg.push(chunk))
             .collect()
+    }
+
+    #[test]
+    fn sustained_speech_without_gaps_is_not_cut_off_by_the_floor() {
+        // 8 s with no pause: a floor that follows the talker would end this after ~3 s.
+        let mut seg = UtteranceSegmenter::new(RATE);
+        let mut seed = 21;
+        let mut signal = noise(RATE as usize * 2, 0.003, &mut seed);
+        signal.extend(speech_over(0.003, RATE as usize * 8, &mut seed));
+        signal.extend(noise(RATE as usize * 3, 0.003, &mut seed));
+
+        let utterances = feed(&mut seg, &signal);
+        assert_eq!(utterances.len(), 1, "got {} utterances", utterances.len());
+        let len = utterances[0].len();
+        assert!(len >= RATE as usize * 8, "utterance cut short: {len}");
+        assert!(len <= RATE as usize * 10, "utterance too long: {len}");
+    }
+
+    #[test]
+    fn sudden_rise_in_room_noise_during_an_utterance_is_relearned() {
+        let mut seg = UtteranceSegmenter::new(RATE);
+        let mut seed = 33;
+        let mut signal = noise(RATE as usize * 3, 0.003, &mut seed);
+        // A generator starts and never stops.
+        signal.extend(noise(RATE as usize * 45, 0.05, &mut seed));
+
+        let utterances = feed(&mut seg, &signal);
+        // At most the first 20 s of the step is reported before the floor is re-learned.
+        assert!(utterances.len() <= 1, "got {} utterances", utterances.len());
+        assert!(!seg.in_speech, "stuck in speech after the noise step");
+        assert!(seg.noise_floor() > 0.03, "floor {}", seg.noise_floor());
     }
 
     #[test]
