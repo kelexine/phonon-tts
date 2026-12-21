@@ -460,7 +460,7 @@ impl MoonshineDecoder {
             current_tok = next_tok;
         }
         if !stopped_early && !tokens.is_empty() {
-            tracing::warn!(max_tokens, "decoder hit max_tokens cap before EOS");
+            tracing::debug!(max_tokens, "decoder hit max_tokens cap before EOS");
         }
 
         Ok(tokens)
