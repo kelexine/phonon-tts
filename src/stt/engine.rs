@@ -14,6 +14,7 @@ use crate::stt::decoder::MoonshineDecoder;
 use crate::stt::encoder::MoonshineEncoder;
 use crate::stt::frontend::AudioFrontend;
 use crate::stt::layers::{load_gguf_map, load_safetensors_map};
+use crate::stt::timing::{StageTimings, timed};
 
 struct MoonshineInner {
     sample_rate: u32,
@@ -42,6 +43,7 @@ impl SttEngine {
     /// Load `config.json`, `moonshine-streaming-tiny-Q8_0.gguf` (preferred for `Q8`, falling back
     /// to legacy `model.q8.gguf`) or `model.safetensors`, and `tokenizer.json`.
     pub fn load(cfg: &SttConfig) -> Result<Self> {
+        let started = std::time::Instant::now();
         let config_path = cfg.model_dir.join("config.json");
         let gguf_path = {
             let preferred = cfg.model_dir.join(STT_GGUF_NAME);
@@ -76,8 +78,12 @@ impl SttEngine {
         let encoder = MoonshineEncoder::load(&tensors, &model_cfg.encoder_config, cfg.quant)?;
         let decoder = MoonshineDecoder::load(&tensors, &model_cfg, cfg.quant)?;
 
-        let tokenizer = Tokenizer::from_file(&tokenizer_path)
+        let weights_ms = started.elapsed().as_millis() as u64;
+        let (tokenizer, tokenizer_time) = timed(|| Tokenizer::from_file(&tokenizer_path));
+        let tokenizer = tokenizer
             .map_err(|e| Error::InvalidArgument(format!("failed to load tokenizer.json: {e}")))?;
+        let tokenizer_ms = tokenizer_time.as_millis() as u64;
+        tracing::debug!(weights_ms, tokenizer_ms, "stt load timings");
 
         Ok(Self {
             inner: Arc::new(MoonshineInner {
@@ -113,18 +119,27 @@ impl SttEngine {
     }
 
     fn transcribe_chunk(&self, samples: &[f32]) -> Result<String> {
-        let (features, enc_len) = self.inner.frontend.forward(samples)?;
+        let mut timings = StageTimings::default();
+        let (frontend_out, elapsed) = timed(|| self.inner.frontend.forward(samples));
+        timings.frontend = elapsed;
+        let (features, enc_len) = frontend_out?;
         if enc_len == 0 {
             return Ok(String::new());
         }
-        let enc_hidden = self.inner.encoder.forward(&features, enc_len)?;
+        let (enc_out, elapsed) = timed(|| self.inner.encoder.forward(&features, enc_len));
+        timings.encoder = elapsed;
+        let enc_hidden = enc_out?;
         let secs = samples.len() as f32 / self.inner.sample_rate as f32;
         let max_tokens = ((secs * 6.5).ceil() as usize).max(8);
 
-        let token_ids = self
-            .inner
-            .decoder
-            .decode_greedy(&enc_hidden, enc_len, max_tokens)?;
+        let (decoded, elapsed) = timed(|| {
+            self.inner
+                .decoder
+                .decode_greedy(&enc_hidden, enc_len, max_tokens)
+        });
+        timings.decoder = elapsed;
+        let token_ids = decoded?;
+        timings.log(secs, token_ids.len());
         let text = self
             .inner
             .tokenizer

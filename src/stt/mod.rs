@@ -9,6 +9,7 @@ pub mod engine;
 pub mod frontend;
 pub mod layers;
 pub mod quant;
+pub mod timing;
 
 pub use config::{DEFAULT_STT_WEIGHTS_DIR, SttConfig, SttQuantMode};
 pub use engine::SttEngine;
