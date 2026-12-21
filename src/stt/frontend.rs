@@ -4,7 +4,10 @@
 
 use crate::error::Result;
 use crate::stt::config::{MoonshineEncoderConfig, SttQuantMode};
-use crate::stt::layers::{LinearLayer, TensorMap, dot_f32, silu_inplace, take_f32_vec};
+use crate::stt::layers::{LinearLayer, TensorMap, silu_inplace, take_f32_vec};
+
+/// Output rows convolved per GEMM call.
+const CONV_BLOCK_ROWS: usize = 256;
 
 /// Causal 1D convolution layer (`left_pad = kernel_size - 1`, `stride = 2`).
 struct CausalConv1d {
@@ -62,24 +65,52 @@ impl CausalConv1d {
         let out_len = (padded_len - self.kernel_size) / self.stride + 1;
         let mut out = vec![0.0_f32; out_len * self.out_channels];
 
-        for t_out in 0..out_len {
-            let t_start = t_out * self.stride;
-            let dst_row = &mut out[t_out * self.out_channels..(t_out + 1) * self.out_channels];
-            dst_row.copy_from_slice(&self.bias);
-
-            for k in 0..self.kernel_size {
-                let t_pad = t_start + k;
-                if t_pad < left_pad {
-                    continue;
+        // Unfold the causal windows into a matrix and run one blocked SIMD GEMM
+        // per block of rows; blocking bounds the scratch buffer on long audio.
+        let row_len = self.kernel_size * self.in_channels;
+        let mut windows = vec![0.0_f32; CONV_BLOCK_ROWS.min(out_len) * row_len];
+        for (block, dst) in out
+            .chunks_mut(CONV_BLOCK_ROWS * self.out_channels)
+            .enumerate()
+        {
+            let rows = dst.len() / self.out_channels;
+            let windows = &mut windows[..rows * row_len];
+            for (r, window) in windows.chunks_exact_mut(row_len).enumerate() {
+                let t_start = (block * CONV_BLOCK_ROWS + r) * self.stride;
+                for (k, slot) in window.chunks_exact_mut(self.in_channels).enumerate() {
+                    match (t_start + k).checked_sub(left_pad) {
+                        Some(t_in) => slot.copy_from_slice(
+                            &x[t_in * self.in_channels..(t_in + 1) * self.in_channels],
+                        ),
+                        None => slot.fill(0.0),
+                    }
                 }
-                let t_in = t_pad - left_pad;
-                let src_row = &x[t_in * self.in_channels..(t_in + 1) * self.in_channels];
-
-                for (oc, dst) in dst_row.iter_mut().enumerate().take(self.out_channels) {
-                    let w_off = (oc * self.kernel_size + k) * self.in_channels;
-                    let w_slice = &self.weight_oki[w_off..w_off + self.in_channels];
-                    *dst += dot_f32(src_row, w_slice);
-                }
+            }
+            for row in dst.chunks_exact_mut(self.out_channels) {
+                row.copy_from_slice(&self.bias);
+            }
+            assert_eq!(self.weight_oki.len(), self.out_channels * row_len);
+            // SAFETY: `windows` is `rows x row_len` row-major, `weight_oki` is
+            // `out_channels x row_len` (read transposed through its strides) and
+            // `dst` is `rows x out_channels`; all lengths are checked above and
+            // `dst` does not alias either input.
+            unsafe {
+                matrixmultiply::sgemm(
+                    rows,
+                    row_len,
+                    self.out_channels,
+                    1.0,
+                    windows.as_ptr(),
+                    row_len as isize,
+                    1,
+                    self.weight_oki.as_ptr(),
+                    1,
+                    row_len as isize,
+                    1.0,
+                    dst.as_mut_ptr(),
+                    self.out_channels as isize,
+                    1,
+                );
             }
         }
 
@@ -209,5 +240,39 @@ mod tests {
         assert_eq!(out.len(), 4);
         // First frame sees 1 valid input (2 channels * 1.0 = 2.0) + 4 left-pad zeros.
         assert!((out[0] - 2.0).abs() < 1e-5);
+    }
+
+    /// The GEMM path must match a direct convolution, including across block edges.
+    #[test]
+    fn causal_conv1d_matches_direct_convolution() {
+        let (ic, oc, ks, stride) = (7, 5, 5, 2);
+        let wave = |i: usize| ((i * 37 % 101) as f32 - 50.0) / 50.0;
+        let conv = CausalConv1d {
+            in_channels: ic,
+            out_channels: oc,
+            kernel_size: ks,
+            stride,
+            weight_oki: (0..oc * ks * ic).map(wave).collect(),
+            bias: (0..oc).map(wave).collect(),
+        };
+        for seq_len in [1, 2, 5, 511, 512, 513, 1201] {
+            let x: Vec<f32> = (0..seq_len * ic).map(|i| wave(i + 3)).collect();
+            let (out, out_len) = conv.forward(&x, seq_len);
+            assert_eq!(out_len, (seq_len - 1) / stride + 1);
+            for t in 0..out_len {
+                for o in 0..oc {
+                    let mut want = conv.bias[o];
+                    for k in 0..ks {
+                        if let Some(t_in) = (t * stride + k).checked_sub(ks - 1) {
+                            for c in 0..ic {
+                                want += x[t_in * ic + c] * conv.weight_oki[(o * ks + k) * ic + c];
+                            }
+                        }
+                    }
+                    let got = out[t * oc + o];
+                    assert!((got - want).abs() < 1e-3, "len {seq_len} t {t} o {o}");
+                }
+            }
+        }
     }
 }

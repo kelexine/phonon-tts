@@ -40,6 +40,7 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal
 
 # Optional LLM HTTP client for full-duplex voice-chat
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "stream"], optional = true }
+matrixmultiply = { version = "0.3", features = ["threading"] }
 
 [profile.release]
 lto = "thin"
