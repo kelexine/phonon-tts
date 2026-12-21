@@ -1,8 +1,8 @@
 // Author: kelexine <https://github.com/kelexine>
-// Date: 2026-12-20
+// Date: 2026-12-21
 // Purpose: Full-duplex voice-in -> LLM -> phonon-tts voice-out interactive loop (`voice-chat`).
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use futures_util::StreamExt;
 use phonon_tts::capture::{MicCapture, UtteranceSegmenter};
 use phonon_tts::config::EngineConfig;
 use phonon_tts::engine::{SynthesisRequest, TextChunker, TtsEngine, has_speakable_content};
-use phonon_tts::llm::{SseEvent, SseLineBuffer, parse_chat_line};
+use phonon_tts::llm::{STYLE_RESET, SseEvent, SseLineBuffer, ThinkStyler, parse_chat_line};
 use phonon_tts::playback::AudioPlayer;
 use phonon_tts::stt::{DEFAULT_STT_WEIGHTS_DIR, SttConfig, SttEngine, SttQuantMode};
 use serde::Serialize;
@@ -105,6 +105,7 @@ pub fn run(engine_cfg: &EngineConfig, args: &VoiceChatArgs) -> Result<()> {
         .context("failed to build HTTP client")?;
 
     let mut history = vec![ChatMessage::new("system", args.system.clone())];
+    let color = stdout_supports_color();
 
     eprintln!("Voice chat ready. Speak into your mic (Ctrl+C to exit)...");
 
@@ -135,7 +136,12 @@ pub fn run(engine_cfg: &EngineConfig, args: &VoiceChatArgs) -> Result<()> {
             &tts,
             &player,
             engine_cfg.default_voice.as_deref(),
+            color,
         ));
+        if color {
+            // Covers early exits (errors) that left a reasoning span open.
+            print!("{STYLE_RESET}");
+        }
         record_turn(&mut history, reply);
 
         // The microphone kept listening while the assistant spoke, so its queue now holds the
@@ -200,6 +206,7 @@ async fn stream_llm_and_speak(
     tts: &TtsEngine,
     player: &AudioPlayer,
     voice: Option<&str>,
+    color: bool,
 ) -> Result<String> {
     let body = serde_json::json!({
         "model": args.model,
@@ -224,6 +231,7 @@ async fn stream_llm_and_speak(
     let mut lines = SseLineBuffer::default();
     let mut full_reply = String::new();
     let mut chunker = TextChunker::default();
+    let mut styler = ThinkStyler::new(color);
     let mut finished = false;
 
     print!("[Assistant]: ");
@@ -243,7 +251,7 @@ async fn stream_llm_and_speak(
         for line in batch {
             match parse_chat_line(&line) {
                 SseEvent::Delta(delta) => {
-                    print!("{delta}");
+                    print!("{}", styler.push(&delta));
                     let _ = std::io::stdout().flush();
                     full_reply.push_str(&delta);
                     for phrase in chunker.push(&delta) {
@@ -258,13 +266,18 @@ async fn stream_llm_and_speak(
             }
         }
     }
-    println!();
+    println!("{}", styler.finish());
 
     for phrase in chunker.finish() {
         speak_phrase(tts, player, &phrase, voice)?;
     }
     player.drain();
     Ok(full_reply)
+}
+
+/// ANSI styling only on an interactive terminal, and never when `NO_COLOR` is set.
+fn stdout_supports_color() -> bool {
+    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
 
 fn speak_phrase(
