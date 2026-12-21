@@ -55,7 +55,7 @@ target/release/phonon-tts transcribe --stt-quant q8 path/to/audio.mp3
 target/release/phonon-tts transcribe --mic --stt-quant q8
 ```
 
-Notes: the mic VAD adapts to ambient noise. It tracks the room's noise floor (the minimum level over the last 3 s) and requires speech to start at about 3x that floor and to stay above about 2x it, never below `--vad-threshold` (default `0.004` RMS). Use `RUST_LOG=debug` to watch the live level, floor and thresholds, and raise `--vad-threshold` for a microphone with constant hiss. An energy VAD cannot tell speech from a loud non-speech burst (a passing motorbike); such bursts may still produce a spurious transcript.
+Notes: the mic VAD adapts to ambient noise. It tracks the room's noise floor (the minimum level over the last 3 s) and requires speech to start at about 3x that floor and to stay above about 2x it, never below `--vad-threshold` (default `0.004` RMS). Use `RUST_LOG=debug` to watch the live level, floor and thresholds, and raise `--vad-threshold` for a microphone with constant hiss. The floor is frozen while an utterance is open, so long speech cannot raise it and cut itself off. Utterances are capped at 20 s, with the cut placed at the quietest point of the last two seconds and the tail carried into the next segment; if the audio never paused during those 20 s, it is treated as steady noise and the floor is re-learned from it. An energy VAD cannot tell speech from a loud non-speech burst (a passing motorbike); such bursts may still produce a spurious transcript.
 
 ### Stream from stdin / LLM pipe
 ```sh
@@ -74,7 +74,7 @@ target/release/phonon-tts voice-chat \
   --voice Harper
 ```
 
-Notes: `--max-history N` (default `24`, `0` = unlimited) bounds the context sent to the LLM while always keeping the system prompt. Microphone audio captured while the assistant speaks is discarded after playback (plus a short tail guard), so the assistant never answers its own voice. The loop is half-duplex: it does not listen for interruptions while speaking.
+Notes: `--max-history N` (default `24`, `0` = unlimited) bounds the context sent to the LLM while always keeping the system prompt. Reasoning from thinking models (`<think>…</think>`) is printed dimmed and italic on a color terminal (plain when piped or when `NO_COLOR` is set) and is never spoken. Microphone audio captured while the assistant speaks is discarded after playback (plus a short tail guard), so the assistant never answers its own voice. The loop is half-duplex: it does not listen for interruptions while speaking.
 
 ### Start OpenAI + WebSocket server
 ```sh
@@ -90,9 +90,25 @@ curl -s http://127.0.0.1:8080/v1/audio/speech \
 curl -s -F "file=@speech.wav" http://127.0.0.1:8080/v1/audio/transcriptions
 ```
 
+Uploads to `/v1/audio/transcriptions` are limited to 64 MiB (larger bodies get `413`).
+
+### Streaming STT over WebSocket (`/ws/stt`)
+Send 16 kHz mono `i16` little-endian PCM as binary frames (any frame size, odd lengths included). Events come back as JSON text messages:
+
+| Event | Meaning |
+|---|---|
+| `{"event":"ready","sample_rate":16000}` | Sent once after connecting. |
+| `{"event":"partial","text":"..."}` | Rolling hypothesis for the open segment, roughly once per second of audio. |
+| `{"event":"final","text":"..."}` | One finished segment. |
+| `{"event":"flushed"}` | Acknowledges a `flush` command. |
+| `{"event":"error","message":"..."}` | The STT engine is unavailable. |
+
+Audio is cut into segments of at most 20 s at quiet points and every segment gets its own `final`, so join `final` texts with a space (a hyphenated word can land on a cut). Send the text message `flush` (or `{"flush": true}`) to finish the open segment: every `final` owed for audio sent before the command arrives first, then exactly one `flushed`, even if nothing was left to flush. Closing the socket flushes any remaining audio as a last `final`.
+
 ## Architecture
 - `src/engine/`: `ptts::Synth` wrapper, voice validation/aliases, `TextChunker`, PCM/WAV encoders.
 - `src/stt/`: Custom pure-Rust Moonshine Streaming Tiny runtime + `Q8_0` GGUF writer/loader.
+- `src/capture/split.rs`: quiet-point search shared by the STT chunker, the `/ws/stt` segmenter and the mic VAD.
 - `src/download.rs`: Hugging Face model downloader with gated-access diagnostics.
 - `src/llm/`: pure, I/O-free SSE line buffering and OpenAI-compatible delta parsing used by `voice-chat`.
 - `src/resample.rs`: stateful streaming linear resampler with 4th-order Butterworth anti-aliasing (`LowPass4`) when downsampling.
