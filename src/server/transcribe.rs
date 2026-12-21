@@ -1,5 +1,5 @@
 // Author: kelexine <https://github.com/kelexine>
-// Date: 2026-12-18
+// Date: 2026-12-21
 // Purpose: OpenAI /v1/audio/transcriptions and WebSocket /ws/stt endpoints backed by Moonshine STT.
 
 use std::collections::VecDeque;
@@ -14,9 +14,9 @@ use serde::Serialize;
 use tokio::task::JoinHandle;
 
 use crate::capture::decode_audio_to_mono;
+use crate::capture::split::find_segment_split;
 use crate::server::AppState;
 use crate::stt::SttEngine;
-use crate::stt::engine::find_segment_split;
 
 const MAX_SEGMENT_SECS: usize = 20;
 
@@ -31,7 +31,16 @@ enum WsSttEvent {
     Ready { sample_rate: u32 },
     Partial { text: String },
     Final { text: String },
+    Flushed,
     Error { message: String },
+}
+
+/// Work queued behind the running STT job, processed strictly in order.
+enum Pending {
+    /// A finished segment to transcribe and report as a `final` event.
+    Final(Vec<f32>),
+    /// Acknowledge a `flush` command once every earlier `final` has been sent.
+    FlushDone,
 }
 
 /// `POST /v1/audio/transcriptions` (OpenAI-compatible multipart/form-data).
@@ -109,7 +118,15 @@ pub async fn create_transcription(
     }
 }
 
-/// `GET /ws/stt` (streaming 16 kHz i16 LE PCM binary frames in -> partial/final transcripts out).
+/// `GET /ws/stt`: stream 16 kHz mono `i16` LE PCM as binary frames, receive JSON events.
+///
+/// Events: `ready` (once), `partial` (rolling hypothesis for the open segment), `final` (one per
+/// finished segment), `flushed` (acknowledges a `flush` command) and `error`.
+///
+/// Audio is cut into segments of at most 20 s at quiet points and every segment gets its own
+/// `final`, so clients should join `final` texts with a space. Send `flush` (or
+/// `{"flush": true}`) to finish the open segment: every `final` owed for audio sent before the
+/// command arrives first, then exactly one `flushed`, even if there was nothing left to flush.
 pub async fn ws_stt(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
     ws.on_upgrade(move |socket| handle_stt_socket(socket, state.stt))
 }
@@ -141,19 +158,29 @@ async fn handle_stt_socket(socket: WebSocket, stt: Option<SttEngine>) {
     let mut carry_byte: Option<u8> = None;
     let mut samples_since_partial = 0usize;
     let mut generation = 0u64;
-    let mut pending_finals: VecDeque<Vec<f32>> = VecDeque::new();
+    let mut pending: VecDeque<Pending> = VecDeque::new();
     let mut active_job: Option<(JobKind, JoinHandle<crate::Result<String>>)> = None;
 
     loop {
         if active_job.is_none() {
-            if let Some(seg) = pending_finals.pop_front() {
-                active_job = Some((JobKind::Final, spawn_stt(&stt, seg)));
-            } else if samples_since_partial >= partial_step && !pcm_buf.is_empty() {
-                samples_since_partial = 0;
-                active_job = Some((
-                    JobKind::Partial { generation },
-                    spawn_stt(&stt, pcm_buf.clone()),
-                ));
+            match pending.pop_front() {
+                Some(Pending::Final(seg)) => {
+                    active_job = Some((JobKind::Final, spawn_stt(&stt, seg)));
+                }
+                Some(Pending::FlushDone) => {
+                    if !send_event(&mut sender, &WsSttEvent::Flushed).await {
+                        return;
+                    }
+                    continue;
+                }
+                None if samples_since_partial >= partial_step && !pcm_buf.is_empty() => {
+                    samples_since_partial = 0;
+                    active_job = Some((
+                        JobKind::Partial { generation },
+                        spawn_stt(&stt, pcm_buf.clone()),
+                    ));
+                }
+                None => {}
             }
         }
 
@@ -171,15 +198,15 @@ async fn handle_stt_socket(socket: WebSocket, stt: Option<SttEngine>) {
                             &mut pcm_buf,
                             sample_rate,
                             max_segment_samples,
-                            &mut pending_finals,
+                            &mut pending,
                         ) {
                             generation += 1;
                             samples_since_partial = 0;
                         }
                     }
                     Message::Text(raw) => {
-                        if is_flush_command(&raw) && !pcm_buf.is_empty() {
-                            pending_finals.push_back(std::mem::take(&mut pcm_buf));
+                        if is_flush_command(&raw) {
+                            enqueue_flush(&mut pcm_buf, &mut pending);
                             carry_byte = None;
                             samples_since_partial = 0;
                             generation += 1;
@@ -199,17 +226,26 @@ async fn handle_stt_socket(socket: WebSocket, stt: Option<SttEngine>) {
         }
     }
 
+    // Connection closing: deliver what is still owed, but stop as soon as the peer is gone.
     if let Some((kind, handle)) = active_job.take()
         && let Ok(res) = handle.await
+        && !emit_job_event(&mut sender, kind, generation, res).await
     {
-        let _ = emit_job_event(&mut sender, kind, generation, res).await;
+        return;
     }
     if !pcm_buf.is_empty() {
-        pending_finals.push_back(pcm_buf);
+        pending.push_back(Pending::Final(pcm_buf));
     }
-    while let Some(seg) = pending_finals.pop_front() {
-        if let Ok(res) = spawn_stt(&stt, seg).await {
-            let _ = emit_job_event(&mut sender, JobKind::Final, generation, res).await;
+    while let Some(item) = pending.pop_front() {
+        let delivered = match item {
+            Pending::Final(seg) => match spawn_stt(&stt, seg).await {
+                Ok(res) => emit_job_event(&mut sender, JobKind::Final, generation, res).await,
+                Err(_) => true,
+            },
+            Pending::FlushDone => send_event(&mut sender, &WsSttEvent::Flushed).await,
+        };
+        if !delivered {
+            return;
         }
     }
 }
@@ -286,8 +322,23 @@ async fn emit_job_event(
         JobKind::Partial { .. } => return true,
         JobKind::Final => WsSttEvent::Final { text },
     };
-    let payload = serde_json::to_string(&evt).unwrap_or_default();
+    send_event(sender, &evt).await
+}
+
+async fn send_event(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    evt: &WsSttEvent,
+) -> bool {
+    let payload = serde_json::to_string(evt).unwrap_or_default();
     sender.send(Message::Text(payload.into())).await.is_ok()
+}
+
+/// Queue the remaining audio (if any) as a final, then the `flushed` acknowledgement.
+fn enqueue_flush(pcm_buf: &mut Vec<f32>, pending: &mut VecDeque<Pending>) {
+    if !pcm_buf.is_empty() {
+        pending.push_back(Pending::Final(std::mem::take(pcm_buf)));
+    }
+    pending.push_back(Pending::FlushDone);
 }
 
 /// Drain complete `>= max_segment_samples` prefixes at a quiet valley without dropping audio.
@@ -295,14 +346,14 @@ fn drain_full_segments(
     pcm_buf: &mut Vec<f32>,
     sample_rate: u32,
     max_segment_samples: usize,
-    pending_finals: &mut VecDeque<Vec<f32>>,
+    pending: &mut VecDeque<Pending>,
 ) -> bool {
     let mut drained = false;
     while pcm_buf.len() >= max_segment_samples {
         let split_at = find_segment_split(&pcm_buf[..max_segment_samples], sample_rate)
             .clamp(1, max_segment_samples);
         let segment = pcm_buf.drain(..split_at).collect::<Vec<f32>>();
-        pending_finals.push_back(segment);
+        pending.push_back(Pending::Final(segment));
         drained = true;
     }
     drained
@@ -354,12 +405,49 @@ mod tests {
         pcm[quiet_start..quiet_end].fill(0.0);
         let total = pcm.len();
 
-        let mut finals = VecDeque::new();
-        assert!(drain_full_segments(&mut pcm, sr, max_seg, &mut finals));
-        assert_eq!(finals.len(), 2);
-        assert!(finals[0].len() >= quiet_start && finals[0].len() <= quiet_end);
+        let mut queue = VecDeque::new();
+        assert!(drain_full_segments(&mut pcm, sr, max_seg, &mut queue));
+        let lens = queued_lens(&queue);
+        assert_eq!(lens.len(), 2);
+        let first = lens[0].expect("segment");
+        assert!(first >= quiet_start && first <= quiet_end);
 
-        let preserved: usize = finals.iter().map(Vec::len).sum::<usize>() + pcm.len();
+        let preserved: usize = lens.iter().flatten().sum::<usize>() + pcm.len();
         assert_eq!(preserved, total);
+    }
+
+    /// Sample count per queued final; `None` marks a `flushed` acknowledgement.
+    fn queued_lens(queue: &VecDeque<Pending>) -> Vec<Option<usize>> {
+        queue
+            .iter()
+            .map(|p| match p {
+                Pending::Final(s) => Some(s.len()),
+                Pending::FlushDone => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn flush_queues_remaining_audio_then_an_ack() {
+        let mut pcm = vec![0.1_f32; 1_234];
+        let mut queue = VecDeque::new();
+        queue.push_back(Pending::Final(vec![0.0; 7])); // an earlier segment stays ahead
+        enqueue_flush(&mut pcm, &mut queue);
+        assert!(pcm.is_empty());
+        assert_eq!(queued_lens(&queue), vec![Some(7), Some(1_234), None]);
+    }
+
+    #[test]
+    fn flush_with_no_audio_still_acknowledges() {
+        let mut pcm = Vec::new();
+        let mut queue = VecDeque::new();
+        enqueue_flush(&mut pcm, &mut queue);
+        assert_eq!(queued_lens(&queue), vec![None]);
+    }
+
+    #[test]
+    fn flushed_event_has_no_payload() {
+        let json = serde_json::to_string(&WsSttEvent::Flushed).unwrap();
+        assert_eq!(json, r#"{"event":"flushed"}"#);
     }
 }

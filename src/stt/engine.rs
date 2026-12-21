@@ -1,5 +1,5 @@
 // Author: kelexine <https://github.com/kelexine>
-// Date: 2026-12-18
+// Date: 2026-12-21
 // Purpose: Thread-safe SttEngine wrapping Moonshine frontend, encoder, decoder, and HF tokenizer.
 
 use std::fs;
@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use tokenizers::Tokenizer;
 
+use crate::capture::split::{SPLIT_RMS_WINDOW_MS, SPLIT_SEARCH_HALF_SECS, find_quietest_point};
 use crate::error::{Error, Result};
 use crate::stt::config::{MoonshineModelConfig, SttConfig, SttQuantMode};
 use crate::stt::decoder::MoonshineDecoder;
@@ -24,12 +25,6 @@ struct MoonshineInner {
 
 /// Maximum audio chunk length in seconds per decoder pass (well under `max_pos` 81.92s).
 const MAX_CHUNK_SECS: usize = 20;
-
-/// Half-window in seconds searched around each chunk boundary for the quietest split point.
-const SPLIT_SEARCH_HALF_SECS: usize = 2;
-
-/// Energy analysis window length in milliseconds when picking a quiet split point.
-const SPLIT_RMS_WINDOW_MS: usize = 50;
 
 /// Thread-safe handle to a loaded Moonshine Streaming ASR model.
 #[derive(Clone)]
@@ -169,42 +164,6 @@ fn split_audio_chunks(samples: &[f32], sample_rate: u32) -> Vec<&[f32]> {
     }
 
     chunks
-}
-
-/// Pick the quietest 50 ms frame within `[lo, hi]` as a split index into `samples`.
-pub(crate) fn find_quietest_point(
-    samples: &[f32],
-    lo: usize,
-    hi: usize,
-    win: usize,
-) -> Option<usize> {
-    if lo >= hi {
-        return None;
-    }
-    let mut best_pos = lo;
-    let mut best_energy = f32::INFINITY;
-    let mut pos = lo;
-    while pos <= hi {
-        let slice = &samples[pos..pos + win];
-        let energy: f32 = slice.iter().map(|&s| s * s).sum();
-        if energy < best_energy {
-            best_energy = energy;
-            best_pos = pos + win / 2;
-        }
-        pos += win;
-    }
-    Some(best_pos)
-}
-
-/// Find a quiet split point near the end of a full streaming segment (`[len - 2s, len]`).
-pub(crate) fn find_segment_split(samples: &[f32], sample_rate: u32) -> usize {
-    let sr = sample_rate as usize;
-    let win = (sr * SPLIT_RMS_WINDOW_MS / 1000).max(1);
-    let len = samples.len();
-    let search_window = sr * SPLIT_SEARCH_HALF_SECS;
-    let lo = len.saturating_sub(search_window).max(win);
-    let hi = len.saturating_sub(win);
-    find_quietest_point(samples, lo, hi, win).unwrap_or(len)
 }
 
 #[cfg(test)]
