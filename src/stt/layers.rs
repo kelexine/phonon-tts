@@ -8,7 +8,6 @@ use std::io::BufReader;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use xn::nn::Linear;
 use xn::quantized::{GgmlDType, QTensor, gguf_file};
 use xn::{CpuDevice, Shape, Tensor};
 
@@ -60,7 +59,6 @@ pub fn load_gguf_map(path: &Path) -> Result<TensorMap> {
 /// Linear layer supporting either F32 or `Q8_0` quantized weights with zero-alloc `M=1` path.
 pub enum LinearLayer {
     F32 {
-        linear: Linear<f32, CpuDevice>,
         weight: Vec<f32>,
         bias: Option<Vec<f32>>,
         in_features: usize,
@@ -116,7 +114,12 @@ impl LinearLayer {
                     }),
                     SttQuantMode::F32 => {
                         let weight = qtensor.dequantize().map_err(xn_err)?;
-                        build_f32_linear(weight, expected, bias_vec, in_features, out_features)
+                        Ok(Self::F32 {
+                            weight,
+                            bias: bias_vec,
+                            in_features,
+                            out_features,
+                        })
                     }
                 }
             }
@@ -141,15 +144,7 @@ impl LinearLayer {
                     }
                     SttQuantMode::Q8 | SttQuantMode::F32 => {
                         let weight = w.to_vec().map_err(xn_err)?;
-                        let mut linear = Linear::new(w.clone());
-                        if let Some(b_slice) = &bias_vec {
-                            let b_tensor =
-                                Tensor::from_vec(b_slice.clone(), (out_features,), &CpuDevice)
-                                    .map_err(xn_err)?;
-                            linear = linear.with_bias(b_tensor);
-                        }
                         Ok(Self::F32 {
-                            linear,
                             weight,
                             bias: bias_vec,
                             in_features,
@@ -178,11 +173,51 @@ impl LinearLayer {
         }
 
         match self {
-            Self::F32 { linear, .. } => {
-                let xs = Tensor::from_vec(input.to_vec(), (seq_len, in_features), &CpuDevice)
-                    .map_err(xn_err)?;
-                let out = linear.forward(&xs).map_err(xn_err)?;
-                out.to_vec().map_err(xn_err)
+            Self::F32 {
+                weight,
+                bias,
+                out_features,
+                ..
+            } => {
+                let n = *out_features;
+                let expected_in = seq_len * in_features;
+                if input.len() < expected_in {
+                    return Err(Error::InvalidArgument(format!(
+                        "forward_2d input length mismatch: expected {expected_in}, got {}",
+                        input.len()
+                    )));
+                }
+                debug_assert_eq!(weight.len(), n * in_features);
+                let mut out = vec![0.0_f32; seq_len * n];
+                // SAFETY: `input` has length >= `seq_len * in_features`, `weight` has length
+                // `n * in_features` (row-major `[n, k]`, transposed via rsb=1, csb=k), and `out`
+                // has length `seq_len * n`.
+                unsafe {
+                    matrixmultiply::sgemm(
+                        seq_len,
+                        in_features,
+                        n,
+                        1.0,
+                        input.as_ptr(),
+                        in_features as isize,
+                        1,
+                        weight.as_ptr(),
+                        1,
+                        in_features as isize,
+                        0.0,
+                        out.as_mut_ptr(),
+                        n as isize,
+                        1,
+                    );
+                }
+                if let Some(b) = bias {
+                    for row in out.chunks_exact_mut(n) {
+                        for (dst, &bv) in row.iter_mut().zip(b) {
+                            *dst += bv;
+                        }
+                    }
+                }
+                Ok(out)
             }
             Self::Q8 {
                 weight,
@@ -393,29 +428,6 @@ fn matvec_rows(weight: &[f32], x: &[f32], bias: Option<&[f32]>, k: usize, out: &
             None => val,
         };
     }
-}
-
-fn build_f32_linear(
-    weight: Vec<f32>,
-    shape: Shape,
-    bias_vec: Option<Vec<f32>>,
-    in_features: usize,
-    out_features: usize,
-) -> Result<LinearLayer> {
-    let w_tensor = Tensor::from_vec(weight.clone(), shape, &CpuDevice).map_err(xn_err)?;
-    let mut linear = Linear::new(w_tensor);
-    if let Some(b_slice) = &bias_vec {
-        let b_tensor =
-            Tensor::from_vec(b_slice.clone(), (out_features,), &CpuDevice).map_err(xn_err)?;
-        linear = linear.with_bias(b_tensor);
-    }
-    Ok(LinearLayer::F32 {
-        linear,
-        weight,
-        bias: bias_vec,
-        in_features,
-        out_features,
-    })
 }
 
 /// Extract an `f32` `xn::Tensor` of an expected shape from the loaded weight map.
