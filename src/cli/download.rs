@@ -9,6 +9,7 @@ use clap::{Args, ValueEnum};
 use phonon_tts::config::DEFAULT_WEIGHTS_DIR;
 use phonon_tts::download::{
     DEFAULT_STT_REPO, DEFAULT_TTS_REPO, UPSTREAM_STT_REPO, download_stt, download_tts,
+    resolve_tts_download_dir,
 };
 use phonon_tts::stt::DEFAULT_STT_WEIGHTS_DIR;
 
@@ -56,12 +57,13 @@ pub struct DownloadArgs {
 /// Execute `phonon-tts download`.
 pub fn run(args: &DownloadArgs) -> Result<()> {
     if matches!(args.target, DownloadTarget::All | DownloadTarget::Tts) {
+        let dest_dir = resolve_tts_download_dir(&args.tts_dir, &args.tts_repo);
         println!(
             "Downloading TTS model {} -> {}",
             args.tts_repo,
-            args.tts_dir.display()
+            dest_dir.display()
         );
-        let files = download_tts(&args.tts_repo, &args.tts_dir, args.force)?;
+        let files = download_tts(&args.tts_repo, &dest_dir, args.force)?;
         println!("TTS ready ({} file(s) downloaded).", files.len());
     }
 

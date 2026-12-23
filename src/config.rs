@@ -68,7 +68,7 @@ impl Default for EngineConfig {
             quant: QuantMode::Q8,
             lang: Lang::En,
             device: DeviceKind::Cpu,
-            default_voice: Some(DEFAULT_VOICE.to_string()),
+            default_voice: None,
         }
     }
 }
@@ -122,5 +122,10 @@ mod tests {
             resolve_voice_name("4rdlkbxRv4m3UQTW.ba7a5a45@300"),
             "4rdlkbxRv4m3UQTW.ba7a5a45@300"
         );
+    }
+
+    #[test]
+    fn default_config_leaves_voice_unset() {
+        assert!(EngineConfig::default().default_voice.is_none());
     }
 }

@@ -63,6 +63,7 @@ impl SynthesisRequest {
 pub struct TtsEngine {
     synth: Arc<Synth>,
     sample_rate: u32,
+    model_id: String,
 }
 
 impl TtsEngine {
@@ -92,14 +93,22 @@ impl TtsEngine {
         let mut synth = builder.build()?;
         register_builtin_aliases(&mut synth);
 
+        let model_id = infer_model_id(&config.model_source);
         let sample_rate = synth.sample_rate();
         Ok(Self {
             synth: Arc::new(synth),
             sample_rate,
+            model_id,
         })
     }
 
-    /// Output sample rate in Hz (24,000 Hz for `phonon-4.5m-en-9voices`).
+    /// Loaded model identifier derived from `model_source`.
+    #[must_use]
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    /// Output sample rate in Hz (24,000 Hz for Phonon English checkpoints).
     #[must_use]
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
@@ -141,6 +150,23 @@ fn validate_text(text: &str) -> Result<()> {
 #[must_use]
 pub fn has_speakable_content(text: &str) -> bool {
     text.chars().any(char::is_alphanumeric)
+}
+
+fn infer_model_id(model_source: &std::path::Path) -> String {
+    let raw = model_source.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix("hf://") {
+        let repo = stripped.split('@').next().unwrap_or(stripped);
+        return repo.rsplit('/').next().unwrap_or(repo).to_string();
+    }
+    if model_source == std::path::Path::new(crate::config::DEFAULT_WEIGHTS_DIR) {
+        return "phonon-4.5m-en-9voices".to_string();
+    }
+    model_source
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("phonon")
+        .to_string()
 }
 
 fn register_builtin_aliases(synth: &mut Synth) {

@@ -15,6 +15,10 @@ pub enum Error {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
+    /// Requested file or resource was not found (e.g. HTTP 404).
+    #[error("not found: {0}")]
+    NotFound(String),
+
     /// Audio playback device or stream error.
     #[error("audio playback error: {0}")]
     Playback(String),

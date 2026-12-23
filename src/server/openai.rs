@@ -36,11 +36,42 @@ pub struct HealthResponse {
     voices: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VoiceInfo {
-    name: &'static str,
-    id: &'static str,
+    name: String,
+    id: String,
     gender: &'static str,
+}
+
+/// Build API voice entries from the voices actually registered in the loaded engine.
+#[must_use]
+pub fn build_voice_list(registered: &[String]) -> Vec<VoiceInfo> {
+    let mut out = Vec::new();
+    let mut matched_ids = std::collections::HashSet::new();
+
+    for &(name, id, gender) in BUILTIN_VOICES {
+        if registered.iter().any(|v| v == id || v == name) {
+            out.push(VoiceInfo {
+                name: name.to_string(),
+                id: id.to_string(),
+                gender,
+            });
+            matched_ids.insert(name);
+            matched_ids.insert(id);
+        }
+    }
+
+    for voice in registered {
+        if !matched_ids.contains(voice.as_str()) {
+            out.push(VoiceInfo {
+                name: voice.clone(),
+                id: voice.clone(),
+                gender: "unknown",
+            });
+        }
+    }
+
+    out
 }
 
 #[derive(Serialize)]
@@ -63,11 +94,11 @@ pub async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
 }
 
 /// `GET /v1/models`
-pub async fn list_models() -> Json<serde_json::Value> {
+pub async fn list_models(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "object": "list",
         "data": [{
-            "id": "phonon-4.5m-en-9voices",
+            "id": state.engine.model_id(),
             "object": "model",
             "owned_by": "gradium"
         }]
@@ -75,12 +106,8 @@ pub async fn list_models() -> Json<serde_json::Value> {
 }
 
 /// `GET /v1/voices`
-pub async fn list_voices() -> Json<Vec<VoiceInfo>> {
-    let voices = BUILTIN_VOICES
-        .iter()
-        .map(|&(name, id, gender)| VoiceInfo { name, id, gender })
-        .collect();
-    Json(voices)
+pub async fn list_voices(State(state): State<AppState>) -> Json<Vec<VoiceInfo>> {
+    Json(build_voice_list(&state.engine.voices()))
 }
 
 /// `POST /v1/audio/speech`
@@ -142,4 +169,32 @@ fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
         },
     });
     (status, body).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_voice_list_maps_builtins_without_duplicates() {
+        let registered = vec![
+            "Tilly".to_string(),
+            "4rdlkbxRv4m3UQTW.ba7a5a45@300".to_string(),
+        ];
+        let voices = build_voice_list(&registered);
+        assert_eq!(voices.len(), 1);
+        assert_eq!(voices[0].name, "Tilly");
+        assert_eq!(voices[0].id, "4rdlkbxRv4m3UQTW.ba7a5a45@300");
+        assert_eq!(voices[0].gender, "female");
+    }
+
+    #[test]
+    fn build_voice_list_preserves_open_voice_default() {
+        let registered = vec!["default".to_string()];
+        let voices = build_voice_list(&registered);
+        assert_eq!(voices.len(), 1);
+        assert_eq!(voices[0].name, "default");
+        assert_eq!(voices[0].id, "default");
+        assert_eq!(voices[0].gender, "unknown");
+    }
 }
