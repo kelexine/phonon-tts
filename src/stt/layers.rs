@@ -187,7 +187,21 @@ impl LinearLayer {
                         input.len()
                     )));
                 }
-                debug_assert_eq!(weight.len(), n * in_features);
+                assert_eq!(
+                    weight.len(),
+                    n * in_features,
+                    "forward_2d weight length mismatch: expected {}, got {}",
+                    n * in_features,
+                    weight.len()
+                );
+                if let Some(b) = bias {
+                    assert_eq!(
+                        b.len(),
+                        n,
+                        "forward_2d bias length mismatch: expected {n}, got {}",
+                        b.len()
+                    );
+                }
                 let mut out = vec![0.0_f32; seq_len * n];
                 // SAFETY: `input` has length >= `seq_len * in_features`, `weight` has length
                 // `n * in_features` (row-major `[n, k]`, transposed via rsb=1, csb=k), and `out`
@@ -619,5 +633,42 @@ mod tests {
         softmax_inplace(&mut probs);
         let sum: f32 = probs.iter().sum();
         assert!((sum - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn forward_2d_f32_matches_reference_with_bias() {
+        let layer = LinearLayer::F32 {
+            weight: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            bias: Some(vec![0.5, -0.5]),
+            in_features: 3,
+            out_features: 2,
+        };
+        let input = vec![1.0, 0.0, 2.0, -1.0, 1.0, 0.0];
+        let out = layer.forward_2d(&input, 2, 3).unwrap();
+        assert_eq!(out, vec![7.5, 15.5, 1.5, 0.5]);
+    }
+
+    #[test]
+    #[should_panic(expected = "weight length mismatch")]
+    fn forward_2d_f32_panics_on_short_weight() {
+        let layer = LinearLayer::F32 {
+            weight: vec![1.0, 2.0],
+            bias: None,
+            in_features: 3,
+            out_features: 2,
+        };
+        let _ = layer.forward_2d(&[0.0; 6], 2, 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "bias length mismatch")]
+    fn forward_2d_f32_panics_on_short_bias() {
+        let layer = LinearLayer::F32 {
+            weight: vec![0.0; 6],
+            bias: Some(vec![1.0]),
+            in_features: 3,
+            out_features: 2,
+        };
+        let _ = layer.forward_2d(&[0.0; 6], 2, 3);
     }
 }
