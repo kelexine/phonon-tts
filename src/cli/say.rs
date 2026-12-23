@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::Args;
-use phonon_tts::config::{EngineConfig, builtin_voice_names, is_builtin_voice};
+use phonon_tts::config::EngineConfig;
 use phonon_tts::engine::{SynthesisRequest, TtsEngine, has_speakable_content};
 
 /// Arguments for `phonon-tts say`.
@@ -26,14 +26,6 @@ pub fn run(engine_cfg: &EngineConfig, args: &SayArgs) -> Result<()> {
     if !has_speakable_content(&text) {
         anyhow::bail!(
             "provide speakable text (letters or digits), e.g. `phonon-tts say \"Hello world\"`"
-        );
-    }
-    if let Some(voice) = &engine_cfg.default_voice
-        && !is_builtin_voice(voice)
-    {
-        anyhow::bail!(
-            "unknown voice '{voice}'; available voices: {}",
-            builtin_voice_names()
         );
     }
 

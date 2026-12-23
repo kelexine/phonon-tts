@@ -148,10 +148,24 @@ fn download_single_file(
     Ok(())
 }
 
-/// Download the TTS model (`gradium/phonon-4.5m-en-9voices`) into `dest_dir`.
+/// Download a TTS model (e.g. `gradium/phonon-4.5m-en-9voices`, `phonon-13.3m-en`, or `phonon-31m-en`) into `dest_dir`.
 pub fn download_tts(repo_id: &str, dest_dir: &Path, force: bool) -> Result<Vec<PathBuf>> {
     let token = resolve_hf_token();
-    download_repo_files(repo_id, TTS_FILES, dest_dir, force, token.as_deref())
+    let mut downloaded =
+        download_repo_files(repo_id, TTS_FILES, dest_dir, force, token.as_deref())?;
+    // Open-voice models (e.g. phonon-13.3m-en, phonon-31m-en) ship a standalone default voice.
+    match download_repo_files(
+        repo_id,
+        &["default-voice.safetensors"],
+        dest_dir,
+        force,
+        token.as_deref(),
+    ) {
+        Ok(mut extra) => downloaded.append(&mut extra),
+        Err(Error::InvalidArgument(msg)) if msg.contains("HTTP 404") => {}
+        Err(err) => return Err(err),
+    }
+    Ok(downloaded)
 }
 
 /// Download the STT model (Q8 GGUF by default, or upstream safetensors) into `dest_dir`.

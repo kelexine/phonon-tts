@@ -7,9 +7,7 @@ use std::sync::Arc;
 use ptts::checkpoint::{Checkpoint, ResolveOptions};
 use ptts::synth::{SpeechOptions, SpeechStream, Synth};
 
-use crate::config::{
-    BUILTIN_VOICES, EngineConfig, builtin_voice_names, is_builtin_voice, resolve_voice_name,
-};
+use crate::config::{BUILTIN_VOICES, EngineConfig, resolve_voice_name};
 use crate::engine::pronounce::rewrite_for_speech;
 use crate::error::{Error, Result};
 
@@ -78,18 +76,20 @@ impl TtsEngine {
         let checkpoint = Checkpoint::locate(&source, options)?;
 
         let mut builder = checkpoint.builder(config.lang).device(config.device);
-        if let Some(voice) = &config.default_voice {
-            if !is_builtin_voice(voice) {
-                return Err(Error::InvalidArgument(format!(
-                    "unknown voice '{voice}'; available voices: {}",
-                    builtin_voice_names()
-                )));
+        let closed_voices = checkpoint.config.closed_voices();
+        if !closed_voices {
+            for (name, path) in &checkpoint.voices {
+                builder = builder.add_voice(name, path);
             }
+        }
+
+        if let Some(voice) = &config.default_voice {
             builder = builder.voice(resolve_voice_name(voice));
+        } else if closed_voices {
+            builder = builder.voice(resolve_voice_name(crate::config::DEFAULT_VOICE));
         }
 
         let mut synth = builder.build()?;
-        checkpoint.register_voices(&mut synth);
         register_builtin_aliases(&mut synth);
 
         let sample_rate = synth.sample_rate();

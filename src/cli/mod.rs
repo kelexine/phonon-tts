@@ -18,9 +18,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
-use phonon_tts::config::{
-    BUILTIN_VOICES, DEFAULT_VOICE, DEFAULT_WEIGHTS_DIR, EngineConfig, QuantMode,
-};
+use phonon_tts::config::{BUILTIN_VOICES, DEFAULT_WEIGHTS_DIR, EngineConfig, QuantMode};
 
 /// Local streaming Phonon TTS + Moonshine STT CLI and OpenAI/WebSocket server.
 #[derive(Debug, Parser)]
@@ -44,9 +42,9 @@ pub struct GlobalArgs {
     #[arg(long, global = true, value_enum, default_value_t = QuantMode::Q8)]
     pub quant: QuantMode,
 
-    /// Default TTS voice name or checkpoint ID.
-    #[arg(long, global = true, default_value = DEFAULT_VOICE)]
-    pub voice: String,
+    /// Default TTS voice name or checkpoint ID (defaults to Tilly on 4.5m, or `default` on 13.3m/31m).
+    #[arg(long, global = true)]
+    pub voice: Option<String>,
 }
 
 impl GlobalArgs {
@@ -56,7 +54,7 @@ impl GlobalArgs {
         EngineConfig {
             model_source: self.weights.clone(),
             quant: self.quant,
-            default_voice: Some(self.voice.clone()),
+            default_voice: self.voice.clone(),
             ..EngineConfig::default()
         }
     }
