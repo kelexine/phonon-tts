@@ -123,7 +123,10 @@ Code in this repository is licensed under `MIT OR Apache-2.0`.
 - `moonshine-ai/moonshine-streaming-tiny` and [`kelexine/moonshine-streaming-tiny-q8`](https://huggingface.co/kelexine/moonshine-streaming-tiny-q8) are licensed under the **MIT License**.
 
 ## History Note
-`main` history was rewritten once via force-push to remove a stray metadata comment line from `README.md` in earlier commits. If you have an existing clone or fork, re-sync with:
+
+> **Risk of force-push:** Rewriting published history invalidates old commit hashes in existing clones, forks, and open PRs. Re-syncing with `git reset --hard origin/main` permanently discards local uncommitted changes and any unpushed commits on `main`. Save local work to a branch or stash before resetting.
+
+If you have an existing clone or fork, re-sync with:
 ```sh
 git fetch origin && git reset --hard origin/main
 ```
